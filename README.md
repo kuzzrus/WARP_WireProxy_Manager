@@ -54,8 +54,8 @@ https://github.com/kuzzrus/WARP_WireProxy_Manager
 Текущая версия:
 
 ```text
-warpwp v1.3.10
-warp-wireproxy-native.sh v1.2.7
+warpwp v1.3.11
+warp-wireproxy-native.sh v1.2.8
 ```
 
 ---
@@ -67,7 +67,7 @@ warp-wireproxy-native.sh v1.2.7
 ```bash
 sudo bash <<'INSTALL_WARPWP'
 set -Eeuo pipefail
-TAG=v1.3.10
+TAG=v1.3.11
 BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$TAG"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
@@ -468,7 +468,7 @@ warpwp --update
 Чтобы установить строго определённую версию:
 
 ```bash
-warpwp --update v1.3.10
+warpwp --update v1.3.11
 ```
 
 ---
