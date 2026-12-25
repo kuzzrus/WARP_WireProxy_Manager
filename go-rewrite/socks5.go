@@ -18,8 +18,8 @@ const (
 	socksIdleTimeout      = 10 * time.Minute
 )
 
-// Минимальный SOCKS5: без аутентификации, только CONNECT (RFC 1928). Этого
-// достаточно для Xray-outbound, который сейчас смотрит на wireproxy так же.
+// Минимальный SOCKS5: без аутентификации, CONNECT и UDP ASSOCIATE (RFC 1928).
+// Этого достаточно для Xray-outbound, который сейчас смотрит на wireproxy так же.
 func serveSOCKS5(ctx context.Context, ln net.Listener, active *atomic.Pointer[tunnel]) {
 	for {
 		c, err := ln.Accept()
@@ -75,7 +75,7 @@ func handleSOCKS5ConnContext(ctx context.Context, c net.Conn, active *atomic.Poi
 		return
 	}
 	ver, cmd, atyp := buf[0], buf[1], buf[3]
-	if ver != 0x05 || cmd != 0x01 { // поддерживаем только CONNECT
+	if ver != 0x05 || (cmd != 0x01 && cmd != 0x03) { // CONNECT и UDP ASSOCIATE
 		writeSOCKS5Reply(c, 0x07)
 		return
 	}
@@ -111,6 +111,12 @@ func handleSOCKS5ConnContext(ctx context.Context, c net.Conn, active *atomic.Poi
 		return
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
+
+	// Адрес в ASSOCIATE — ожидаемый источник клиента, обычно нулевой; нам он не нужен.
+	if cmd == 0x03 {
+		serveSOCKS5UDP(ctx, c, active)
+		return
+	}
 
 	t := active.Load()
 	if t == nil || !t.Borrow() {

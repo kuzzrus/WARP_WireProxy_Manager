@@ -76,6 +76,13 @@ func (t *tunnel) Borrow() bool {
 	return true
 }
 
+// isRetired — туннель заменён или закрыт, новые потоки через него не открывают.
+func (t *tunnel) isRetired() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.retired || t.closed
+}
+
 func (t *tunnel) Release() {
 	if t == nil {
 		return
