@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -385,9 +384,10 @@ func wireguardKey(t *testing.T) (private, public string) {
 	return hex.EncodeToString(key), hex.EncodeToString(pub)
 }
 
-// TestSOCKS5UDPThroughWireGuard runs the real userspace tunnel against a second WireGuard
-// device on loopback that plays WARP: SOCKS UDP and TCP both have to reach services behind it.
-func TestSOCKS5UDPThroughWireGuard(t *testing.T) {
+// fakeWARP is a second WireGuard device on loopback with an echo service behind it (UDP 5353,
+// TCP 8080), and the real userspace tunnel dialed to it.
+func fakeWARP(t *testing.T) (*tunnel, netip.Addr) {
+	t.Helper()
 	serverPrivate, serverPublic := wireguardKey(t)
 	clientPrivate, clientPublic := wireguardKey(t)
 	serverAddr := netip.MustParseAddr("10.9.0.1")
@@ -454,6 +454,12 @@ func TestSOCKS5UDPThroughWireGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(warp.Close)
+	return warp, serverAddr
+}
+
+// TestSOCKS5UDPThroughWireGuard: SOCKS UDP and TCP both have to reach services behind the tunnel.
+func TestSOCKS5UDPThroughWireGuard(t *testing.T) {
+	warp, serverAddr := fakeWARP(t)
 	var active atomic.Pointer[tunnel]
 	active.Store(warp)
 	server := socksServer(t, &active)
@@ -479,6 +485,6 @@ func TestSOCKS5UDPThroughWireGuard(t *testing.T) {
 	}
 	got := make([]byte, len("over tcp"))
 	if _, err := io.ReadFull(c, got); err != nil || string(got) != "over tcp" {
-		t.Fatalf("TCP echo = %q, %v; port %s", got, err, strconv.Quote(port))
+		t.Fatalf("TCP echo = %q, %v", got, err)
 	}
 }
