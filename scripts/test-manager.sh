@@ -60,6 +60,16 @@ NATIVE_BIN="/bin/false"
 LOCK_FILE="$tmp_dir/scan.lock"
 acquire_admin_lock() { :; }
 ensure_flock() { :; }
+
+# Every scan and install calls --quiet: silent on a clean host, loud when there is something to clean.
+routing_output="$(fix_routing --quiet 2>&1)"
+[[ -z "$routing_output" ]] || fail "quiet routing guard must be silent without a system WARP"
+routing_danger_bool() { return 0; }
+routing_output="$(fix_routing --quiet 2>&1)"
+[[ "$routing_output" == *'--fix-routing --force'* ]] || fail "system WARP must still be reported"
+routing_danger_bool() { return 1; }
+
+real_fix_routing="$(declare -f fix_routing)"
 fix_routing() { :; }
 flock() { return 0; }
 if run_scan 1 test >/dev/null 2>&1; then fail "native scan failure must reach manager caller"; fi
@@ -86,7 +96,25 @@ ip() {
   if [[ "${2:-}" == "link" ]]; then return 1; fi
   return 0
 }
+eval "$real_fix_routing"
 fix_routing --force >/dev/null 2>&1 || fail "explicit routing cleanup mock"
 [[ "$TABLE_51820_FLUSHED" == "0" ]] || fail "routing cleanup must not flush foreign table 51820"
+
+xray_blocks="$(print_xray)"
+[[ "$xray_blocks" == *'"settings": {"address": "127.0.0.1", "port": 40123}'* && "$xray_blocks" == *'"dialerProxy": "WARP-socks5"'* ]] || fail "printed outbounds must use the current Xray format"
+
+# A failed menu action must not end the manager, and set -e must still hold inside it.
+failing_action() { false; printf 'reached\n'; }
+menu_output="$({ menu_action failing_action; printf 'menu alive\n'; } 2>&1)"
+[[ "$menu_output" == *'menu alive'* && "$menu_output" != *'reached'* ]] || fail "menu action error handling"
+
+timer_installed_bool() { echo 1; }
+cron_installed_bool() { echo 0; }
+get_timer_minutes() { echo 15; }
+install_timer_check() { printf 'timer:%s' "$1"; }
+install_cron_check() { printf 'cron'; }
+[[ "$(install_scheduler_keeping_choice)" == "timer:15" ]] || fail "reinstall must keep the systemd timer"
+timer_installed_bool() { echo 0; }
+[[ "$(install_scheduler_keeping_choice)" == "cron" ]] || fail "without a timer the install uses cron"
 
 printf '[OK] manager scheduler/config/lock tests completed\n'
