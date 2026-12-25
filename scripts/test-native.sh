@@ -289,7 +289,7 @@ rollback_install_transaction || fail "rollback install transaction"
 for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE" "$GOOD_ENDPOINTS_FILE" "$BAD_ENDPOINTS_FILE" "$SERVICE_FILE"; do cmp -s "$managed" "$managed.before" || fail "rollback must restore $(basename "$managed")"; done
 
 # The whole `--check` run, through its exit trap: a repaired endpoint has to survive the process,
-# and a service switched off with `systemctl disable` has to stay off.
+# and a service switched off with `systemctl disable` has to stay off, also when that happens mid-run.
 run_full_check() (
   # shellcheck source=../warp-wireproxy-native.sh
   source "$ROOT_DIR/warp-wireproxy-native.sh"
@@ -305,27 +305,32 @@ run_full_check() (
   ss() { :; }
   ip() { return 1; }
   systemctl() {
+    local state="$SERVICE_STATE"
+    [[ -e "$e2e/stopped" ]] && state=disabled
     printf '%s\n' "$*" >> "$e2e/systemctl.log"
     case "$*" in
       *wg-quick@*|*warp-svc*) return 1 ;;
-      'is-active --quiet wireproxy') [[ "$SERVICE_STATE" == "enabled" ]] ;;
-      'is-enabled wireproxy') printf '%s\n' "$SERVICE_STATE"; [[ "$SERVICE_STATE" == "enabled" ]] ;;
+      'is-active --quiet wireproxy') [[ "$state" == "enabled" ]] ;;
+      'is-enabled wireproxy') printf '%s\n' "$state"; [[ "$state" == "enabled" ]] ;;
       *) return 0 ;;
     esac
   }
   curl() {
     local conf="$PROXY_CONF" arg
     for arg in "$@"; do [[ "$arg" == "socks5h://127.0.0.1:$SCAN_SOCKS_PORT" ]] && conf="$SCAN_PROXY_CONF"; done
+    if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
     grep -q '188.114.96.10:2408' "$conf" || return 28
     # The first request after the switch fails, like a handshake that is not up yet.
     if [[ "$conf" == "$PROXY_CONF" && ! -e "$e2e/handshake-up" ]]; then : > "$e2e/handshake-up"; return 28; fi
+    # A Stop during the final check leaves nothing answering.
+    if [[ "$STOP_AT" == "final" && "$conf" == "$PROXY_CONF" ]]; then : > "$e2e/stopped"; return 28; fi
     printf 'ip=1.1.1.1\ncolo=HEL\nloc=FI\nwarp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'
   }
   main --check --endpoints '188.114.96.10:2408'
 )
 full_check() {
-  SERVICE_STATE="$1"
-  e2e="$tmp_dir/check-$SERVICE_STATE"
+  SERVICE_STATE="$1"; STOP_AT="${2:-}"
+  e2e="$tmp_dir/check-$SERVICE_STATE-$STOP_AT"
   mkdir -p "$e2e/wg"
   printf '%s\n' '[Peer]' 'Endpoint = 162.159.192.1:1111' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
   : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
@@ -334,7 +339,7 @@ full_check() {
   run_full_check > "$e2e/out.log" 2>&1
   check_rc=$?
   set -e
-  [[ "$check_rc" == "0" ]] || { cat "$e2e/out.log" >&2; fail "--check ($SERVICE_STATE) exited with $check_rc"; }
+  [[ "$check_rc" == "${3:-0}" ]] || { cat "$e2e/out.log" >&2; fail "--check ($SERVICE_STATE $STOP_AT) exited with $check_rc"; }
 }
 
 full_check enabled
@@ -345,5 +350,13 @@ if grep -q 'system WARP' "$e2e/out.log"; then fail "a clean host must not be war
 full_check disabled
 grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "--check must not touch a disabled service"
 if grep -q '^restart wireproxy\|^start wireproxy' "$e2e/systemctl.log"; then fail "--check started a disabled service"; fi
+
+full_check enabled scan
+grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "a Stop during the scan must leave the endpoint alone"
+if grep -q '^restart wireproxy\|^start wireproxy' "$e2e/systemctl.log"; then fail "--check restarted a service stopped during the scan"; fi
+
+full_check enabled final 1
+grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "a failed final check must restore the endpoint"
+[[ "$(grep -c '^restart wireproxy' "$e2e/systemctl.log")" == "1" ]] || fail "the rollback restarted a service stopped during the final check"
 
 printf '[OK] native policy/stability/cache tests completed\n'

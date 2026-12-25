@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.11 — Stop holds during a check (warpwp 1.3.11, native 1.2.8)
+
+- A service switched off while `--check` or a repair scan is running stays off:
+  the check no longer restarts it when it applies or rolls back an endpoint.
+
 ## v1.3.10 — endpoint repair that sticks (warpwp 1.3.10, native 1.2.7)
 
 - `--check` (cron, timer, `warpwp --check/--quick-scan/--deep-scan`) kept the
