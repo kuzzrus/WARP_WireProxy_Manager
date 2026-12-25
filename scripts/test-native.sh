@@ -27,6 +27,13 @@ JSON
 [[ "$(select_wireproxy_release_url x86_64 "$tmp_dir/wireproxy-release.json")" == "https://example.invalid/amd64" ]] || fail "AMD64 asset selection"
 
 [[ "$(normalize_code_list 'hel, arn HEL')" == "HEL,ARN" ]] || fail "normalize_code_list"
+
+# A wildcard bind is listed by ss as 0.0.0.0, * or [::], never as a loopback address.
+ss() { printf '%s\n' 'LISTEN 0 4096 0.0.0.0:40000 0.0.0.0:*' 'LISTEN 0 4096 *:40001 *:*'; }
+expect_true "IPv4 wildcard listener" socks_port_listening 0.0.0.0 40000
+expect_true "IPv6 wildcard listener" socks_port_listening '[::]' 40001
+expect_false "nothing listens on the wildcard port" socks_port_listening 0.0.0.0 40002
+unset -f ss
 parse_args --scanner auto --node 'hel,arn' --avoid-country ru --policy-mode strict --stability-probes 7
 [[ "$SCANNER:$NODE_ALLOW:$COUNTRY_DENY:$POLICY_MODE:$STABILITY_PROBES" == "auto:HEL,ARN:RU:strict:7" ]] || fail "parse_args scanner/policy"
 if (parse_args --ports '' >/dev/null 2>&1); then fail "empty --ports must be rejected"; fi
@@ -280,5 +287,63 @@ begin_install_transaction || fail "begin install transaction"
 for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE" "$GOOD_ENDPOINTS_FILE" "$BAD_ENDPOINTS_FILE" "$SERVICE_FILE"; do printf 'changed\n' > "$managed"; done
 rollback_install_transaction || fail "rollback install transaction"
 for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE" "$GOOD_ENDPOINTS_FILE" "$BAD_ENDPOINTS_FILE" "$SERVICE_FILE"; do cmp -s "$managed" "$managed.before" || fail "rollback must restore $(basename "$managed")"; done
+
+# The whole `--check` run, through its exit trap: a repaired endpoint has to survive the process,
+# and a service switched off with `systemctl disable` has to stay off.
+run_full_check() (
+  # shellcheck source=../warp-wireproxy-native.sh
+  source "$ROOT_DIR/warp-wireproxy-native.sh"
+  WG_DIR="$e2e/wg"; PROXY_CONF="$WG_DIR/proxy.conf"; WARP_CONF="$WG_DIR/warp.wireproxy.conf"
+  LEGACY_WARP_CONF="$WG_DIR/warp.conf"; ACCOUNT_JSON="$WG_DIR/account"; PRIVATE_KEY_FILE="$WG_DIR/key"
+  GOOD_ENDPOINTS_FILE="$WG_DIR/good"; BAD_ENDPOINTS_FILE="$WG_DIR/bad"; SERVICE_FILE="$WG_DIR/unit"
+  INSTALL_BACKUP_ROOT="$e2e/backup"; QUICK_CHECK_RETRY_DELAY=0; STABILITY_PROBES=3
+  require_root() { :; }
+  check_deps_light() { :; }
+  acquire_internal_lock() { :; }
+  find_wireproxy_bin() { printf '%s' true; }
+  socks_port_listening() { return 0; }
+  ss() { :; }
+  ip() { return 1; }
+  systemctl() {
+    printf '%s\n' "$*" >> "$e2e/systemctl.log"
+    case "$*" in
+      *wg-quick@*|*warp-svc*) return 1 ;;
+      'is-active --quiet wireproxy') [[ "$SERVICE_STATE" == "enabled" ]] ;;
+      'is-enabled wireproxy') printf '%s\n' "$SERVICE_STATE"; [[ "$SERVICE_STATE" == "enabled" ]] ;;
+      *) return 0 ;;
+    esac
+  }
+  curl() {
+    local conf="$PROXY_CONF" arg
+    for arg in "$@"; do [[ "$arg" == "socks5h://127.0.0.1:$SCAN_SOCKS_PORT" ]] && conf="$SCAN_PROXY_CONF"; done
+    grep -q '188.114.96.10:2408' "$conf" || return 28
+    # The first request after the switch fails, like a handshake that is not up yet.
+    if [[ "$conf" == "$PROXY_CONF" && ! -e "$e2e/handshake-up" ]]; then : > "$e2e/handshake-up"; return 28; fi
+    printf 'ip=1.1.1.1\ncolo=HEL\nloc=FI\nwarp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'
+  }
+  main --check --endpoints '188.114.96.10:2408'
+)
+full_check() {
+  SERVICE_STATE="$1"
+  e2e="$tmp_dir/check-$SERVICE_STATE"
+  mkdir -p "$e2e/wg"
+  printf '%s\n' '[Peer]' 'Endpoint = 162.159.192.1:1111' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
+  : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
+  # Not in a condition: the script relies on its own set -e.
+  set +e
+  run_full_check > "$e2e/out.log" 2>&1
+  check_rc=$?
+  set -e
+  [[ "$check_rc" == "0" ]] || { cat "$e2e/out.log" >&2; fail "--check ($SERVICE_STATE) exited with $check_rc"; }
+}
+
+full_check enabled
+grep -q '^Endpoint = 188.114.96.10:2408' "$e2e/wg/proxy.conf" || fail "--check must keep the repaired endpoint after it exits"
+[[ -e "$e2e/handshake-up" ]] || fail "the transient final check failure was not exercised"
+if grep -q 'system WARP' "$e2e/out.log"; then fail "a clean host must not be warned about system WARP"; fi
+
+full_check disabled
+grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "--check must not touch a disabled service"
+if grep -q '^restart wireproxy\|^start wireproxy' "$e2e/systemctl.log"; then fail "--check started a disabled service"; fi
 
 printf '[OK] native policy/stability/cache tests completed\n'

@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.3.10 — endpoint repair that sticks (warpwp 1.3.10, native 1.2.7)
+
+- `--check` (cron, timer, `warpwp --check/--quick-scan/--deep-scan`) kept the
+  new endpoint only until it exited: since v1.3.8 the run opened the install
+  transaction and never committed it, so the dead endpoint was restored while
+  the run still reported success.
+- The final check retries before giving up on a freshly selected endpoint.
+- A wireproxy service switched off with `systemctl disable --now` stays off;
+  `--check` no longer starts it again.
+- The printed Xray outbounds use the current format (flat SOCKS settings and
+  `sockopt.dialerProxy`); recent Xray refuses to start with the old one.
+- `--host 0.0.0.0` / `--host [::]` no longer fails the install, and warns that
+  the SOCKS5 port has no password.
+- Reinstalling keeps a systemd timer scheduler instead of switching to cron.
+- A failed menu action returns to the menu instead of closing the manager.
+- The routing guard is silent when it has nothing to report.
+- wireproxy moved to `windtf/wireproxy`: updated the release URL and the
+  `go install` fallback, which failed under the old module path.
+- The generated `wireproxy.service` is world-readable, as systemd expects.
+
 ## v1.3.9 — remaining P2 audit fixes (warpwp 1.3.9, native 1.2.6)
 
 - ARMv7 installs now select the exact `wireproxy_linux_arm` release asset and

@@ -27,16 +27,16 @@ systemctl enable --now wg-quick@warp
 
 Начиная с `warpwp v1.2.1` и `warp-wireproxy-native.sh v1.1.4` добавлена защита:
 
-- `warpwp --fix-routing` отключает опасный системный WARP full-tunnel и не трогает `wireproxy` SOCKS5;
+- `warpwp --fix-routing` показывает диагностику, а `warpwp --fix-routing --force` отключает опасный системный WARP full-tunnel и не трогает `wireproxy` SOCKS5;
 - `warpwp --doctor` показывает routing guard: `ip rule`, `table 51820`, `interface warp`, `wg-quick@warp`;
-- `warpwp --install`, `--check`, `--quick-scan`, `--deep-scan` перед работой очищают конфликтующий system-WARP routing;
+- `warpwp --install`, `--check`, `--quick-scan`, `--deep-scan` предупреждают о конфликтующем system-WARP routing, но маршруты сами не меняют;
 - `/etc/wireguard/warp.conf` создаётся как guard-файл: случайный `wg-quick up warp` завершится ошибкой до добавления full-tunnel маршрутов;
 - рабочий конфиг для `wireproxy` остаётся `/etc/wireguard/proxy.conf`.
 
 Аварийное восстановление после сломанного WARP routing:
 
 ```bash
-warpwp --fix-routing
+warpwp --fix-routing --force
 ip route get 1.1.1.1
 ip route get <твой-admin-ip>
 ```
@@ -54,8 +54,8 @@ https://github.com/kuzzrus/WARP_WireProxy_Manager
 Текущая версия:
 
 ```text
-warpwp v1.3.9
-warp-wireproxy-native.sh v1.2.6
+warpwp v1.3.10
+warp-wireproxy-native.sh v1.2.7
 ```
 
 ---
@@ -67,7 +67,7 @@ warp-wireproxy-native.sh v1.2.6
 ```bash
 sudo bash <<'INSTALL_WARPWP'
 set -Eeuo pipefail
-TAG=v1.3.9
+TAG=v1.3.10
 BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$TAG"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
@@ -187,6 +187,8 @@ warp-wireproxy-native.sh --check --scan-count 25
 ```
 
 Режим `--check` делает лёгкую проверку уже установленных команд и не запускает `apt update` / `apt install`. Если `wireproxy` активен и SOCKS5-порт слушает, он также не перезапускается: текущие соединения через SOCKS5 не обрываются. Перезапуск выполняется только если сервис или порт действительно недоступен. Это важно для cron/timer, чтобы каждые 10 минут не дёргать пакетный менеджер и не рвать пользовательский трафик.
+
+Выключить WARP насовсем — `systemctl disable --now wireproxy`: такой сервис проверка не запускает. Просто остановленный (`systemctl stop`) она поднимет при следующем запуске. Включить обратно: `systemctl enable --now wireproxy`.
 
 ---
 
@@ -466,7 +468,7 @@ warpwp --update
 Чтобы установить строго определённую версию:
 
 ```bash
-warpwp --update v1.3.9
+warpwp --update v1.3.10
 ```
 
 ---
