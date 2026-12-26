@@ -4,10 +4,13 @@
 
 - wireproxy reads only the first `Address` line, and the IPv4 and IPv6 addresses
   were written on two, so the proxy never had IPv6. New configs put both on one
-  line.
-- `--check` merges the two lines in installed configs, restarting wireproxy once.
-  Names with an IPv6 address then go over IPv6; where IPv6 does not answer through
-  the tunnel, they stay on IPv4 (`ResolveStrategy = ipv4`).
+  line, and `--check` merges the two lines in installed ones.
+- wireproxy takes one address per name and does not fall back to IPv4, so the
+  install and every `--check` decide which family names use: IPv6 while it answers
+  through the tunnel, otherwise IPv4 (a marked `[Resolve]` section, removed once
+  IPv6 answers again). A `[Resolve]` section of your own is left alone.
+- Endpoints are judged over IPv4, as before, and the health check asks for IPv4
+  explicitly.
 
 ## v1.3.11 — Stop holds during a check (warpwp 1.3.11, native 1.2.8)
 

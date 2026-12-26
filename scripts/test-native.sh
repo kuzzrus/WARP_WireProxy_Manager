@@ -107,6 +107,7 @@ expect_true "shadow candidate probe succeeds" test_endpoint "162.159.192.5:2408"
 [[ "$PROD_RESTARTS" == "0" ]] || fail "test_endpoint must not restart production wireproxy"
 [[ "$PROD_SET_ENDPOINT_CALLS" == "0" ]] || fail "test_endpoint must not rewrite production PROXY_CONF"
 grep -q '^Endpoint = 162.159.192.5:2408' "$SCAN_PROXY_CONF" || fail "scan config must carry the tested candidate"
+grep -qx 'ResolveStrategy = ipv4' "$SCAN_PROXY_CONF" || fail "candidates are judged over IPv4, whatever production prefers"
 grep -q '^Endpoint = old.example.com:1111' "$PROXY_CONF" || fail "production config must stay untouched while scanning"
 best_line="$(pick_best_line "$RESULT_FILE")"
 [[ -n "$best_line" ]] || fail "shadow probe did not produce a winning candidate"
@@ -296,11 +297,8 @@ for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$
 rollback_install_transaction || fail "rollback install transaction"
 for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE" "$GOOD_ENDPOINTS_FILE" "$BAD_ENDPOINTS_FILE" "$SERVICE_FILE"; do cmp -s "$managed" "$managed.before" || fail "rollback must restore $(basename "$managed")"; done
 
-# The whole `--check` run, through its exit trap: a repaired endpoint has to survive the process,
-# and a service switched off with `systemctl disable` has to stay off, also when that happens mid-run.
-run_full_check() (
-  # shellcheck source=../warp-wireproxy-native.sh
-  source "$ROOT_DIR/warp-wireproxy-native.sh"
+# The network and systemd a whole run meets, for the script sourced into the same shell.
+fake_host() {
   WG_DIR="$e2e/wg"; PROXY_CONF="$WG_DIR/proxy.conf"; WARP_CONF="$WG_DIR/warp.wireproxy.conf"
   LEGACY_WARP_CONF="$WG_DIR/warp.conf"; ACCOUNT_JSON="$WG_DIR/account"; PRIVATE_KEY_FILE="$WG_DIR/key"
   GOOD_ENDPOINTS_FILE="$WG_DIR/good"; BAD_ENDPOINTS_FILE="$WG_DIR/bad"; SERVICE_FILE="$WG_DIR/unit"
@@ -324,11 +322,17 @@ run_full_check() (
     esac
   }
   curl() {
-    local conf="$PROXY_CONF" arg
+    local conf="$PROXY_CONF" url="" arg
     for arg in "$@"; do
       [[ "$arg" == "socks5h://127.0.0.1:$SCAN_SOCKS_PORT" ]] && conf="$SCAN_PROXY_CONF"
-      if [[ "$arg" == "$TEST6_URL" && "${IPV6_ANSWERS:-yes}" == "no" ]]; then return 28; fi
+      if [[ "$arg" == https://* ]]; then url="$arg"; fi
     done
+    # Like wireproxy: with both addresses, names go over IPv6 unless the config keeps them on IPv4.
+    if [[ "${IPV6_ANSWERS:-yes}" == "no" ]]; then
+      if [[ "$url" == "$TEST6_URL" ]]; then return 28; fi
+      if [[ "$url" == "$TEST_URL" ]] && grep -q '^Address = .*:' "$conf" && ! grep -qx 'ResolveStrategy = ipv4' "$conf"; then return 28; fi
+    fi
+    if [[ "${IPV4_ANSWERS:-yes}" == "no" && "$url" == "$TEST4_URL" ]]; then return 28; fi
     if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
     grep -q '188.114.96.10:2408' "$conf" || return 28
     # The first request after the switch fails, like a handshake that is not up yet.
@@ -337,6 +341,13 @@ run_full_check() (
     if [[ "$STOP_AT" == "final" && "$conf" == "$PROXY_CONF" ]]; then : > "$e2e/stopped"; return 28; fi
     printf 'ip=1.1.1.1\ncolo=HEL\nloc=FI\nwarp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'
   }
+}
+# The whole `--check` run, through its exit trap: a repaired endpoint has to survive the process,
+# and a service switched off with `systemctl disable` has to stay off, also when that happens mid-run.
+run_full_check() (
+  # shellcheck source=../warp-wireproxy-native.sh
+  source "$ROOT_DIR/warp-wireproxy-native.sh"
+  fake_host
   main --check --endpoints '188.114.96.10:2408'
 )
 full_check() {
@@ -370,34 +381,86 @@ full_check enabled final 1
 grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "a failed final check must restore the endpoint"
 [[ "$(grep -c '^restart wireproxy' "$e2e/systemctl.log")" == "1" ]] || fail "the rollback restarted a service stopped during the final check"
 
-# Configs written before 1.2.9 carry the addresses on two lines, of which wireproxy reads only the first.
-run_old_config_check() {
+# Whole runs on a working tunnel, where IPv6 or IPv4 inside it may or may not answer.
+run_ok() {
   set +e
-  run_full_check > "$e2e/out.log" 2>&1
+  "$1" > "$e2e/out.log" 2>&1
   check_rc=$?
   set -e
-  [[ "$check_rc" == "0" ]] || { cat "$e2e/out.log" >&2; fail "--check on an old config (IPv6 $IPV6_ANSWERS) exited with $check_rc"; }
+  [[ "$check_rc" == "0" ]] || { cat "$e2e/out.log" >&2; fail "$1 (IPv6 $IPV6_ANSWERS, IPv4 $IPV4_ANSWERS) exited with $check_rc"; }
 }
-old_config_check() {
-  SERVICE_STATE=enabled; STOP_AT=""; IPV6_ANSWERS="$1"
-  e2e="$tmp_dir/old-config-$1"
+new_host() {
+  SERVICE_STATE=enabled; STOP_AT=""; IPV6_ANSWERS="$2"; IPV4_ANSWERS="yes"
+  e2e="$tmp_dir/$1"
   mkdir -p "$e2e/wg"
-  printf '%s\n' '[Interface]' 'Address = 172.16.0.2/32' 'Address = 2606:4700:110:8a00::1/128' '' '[Peer]' 'Endpoint = 188.114.96.10:2408' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
-  : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
-  run_old_config_check
-  grep -qx 'Address = 172.16.0.2/32, 2606:4700:110:8a00::1/128' "$e2e/wg/proxy.conf" || fail "--check must put both addresses on one line"
-  [[ "$(grep -c '^Address' "$e2e/wg/proxy.conf")" == "1" ]] || fail "--check must drop the second Address line"
+  : > "$e2e/systemctl.log"
+}
+write_proxy_conf() {
+  printf '%s\n' '[Interface]' "$@" '' '[Peer]' 'Endpoint = 188.114.96.10:2408' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
+  : > "$e2e/wg/unit"
 }
 restarts() { grep -c '^restart wireproxy' "$e2e/systemctl.log" || true; }
+pinned() { grep -qx 'ResolveStrategy = ipv4' "$e2e/wg/proxy.conf"; }
+merged='Address = 172.16.0.2/32, 2606:4700:110:8a00::1/128'
+# Versions before 1.2.9 wrote the addresses on two lines, of which wireproxy reads only the first.
+old_lines=('Address = 172.16.0.2/32' 'Address = 2606:4700:110:8a00::1/128')
 
-old_config_check yes
-[[ "$(restarts)" == "1" ]] || fail "merging the addresses restarts wireproxy once"
-if grep -q 'ResolveStrategy' "$e2e/wg/proxy.conf"; then fail "a working IPv6 must stay preferred"; fi
-run_old_config_check
-[[ "$(restarts)" == "1" ]] || fail "a merged config must not be rewritten again"
+new_host old-config yes; write_proxy_conf "${old_lines[@]}"
+run_ok run_full_check
+grep -qx "$merged" "$e2e/wg/proxy.conf" || fail "--check must put both addresses on one line"
+[[ "$(grep -c '^Address' "$e2e/wg/proxy.conf")" == "1" ]] || fail "--check must drop the second Address line"
+expect_false "a working IPv6 must stay preferred" pinned
+run_ok run_full_check
+[[ "$(restarts)" == "1" ]] || fail "merging restarts wireproxy once, and a merged config is left alone"
 
-old_config_check no
-grep -qx 'ResolveStrategy = ipv4' "$e2e/wg/proxy.conf" || fail "without IPv6 in the tunnel names must stay on IPv4"
-[[ "$(restarts)" == "2" ]] || fail "going back to IPv4 takes one more restart"
+new_host old-config-no-ipv6 no; write_proxy_conf "${old_lines[@]}"
+run_ok run_full_check
+expect_true "without IPv6 in the tunnel names stay on IPv4" pinned
+run_ok run_full_check
+[[ "$(restarts)" == "2" ]] || fail "a missing IPv6 must not restart wireproxy at every check"
+if grep -q 'перескан' "$e2e/out.log"; then fail "names kept on IPv4 must not look like a dead tunnel"; fi
+IPV6_ANSWERS=yes; run_ok run_full_check
+expect_false "IPv6 that answers again is used again" pinned
+[[ "$(restarts)" == "3" ]] || fail "turning IPv6 back on takes one restart"
+IPV6_ANSWERS=no; run_ok run_full_check
+expect_true "IPv6 that stops answering later keeps names on IPv4" pinned
+if grep -q 'перескан' "$e2e/out.log"; then fail "losing IPv6 must not start an endpoint scan"; fi
+[[ "$(grep -c '^\[Resolve\]' "$e2e/wg/proxy.conf")" == "1" ]] || fail "one Resolve section at a time"
+
+new_host own-resolve no; write_proxy_conf "$merged"
+printf '%s\n' '[Resolve]' 'ResolveStrategy = ipv4' >> "$e2e/wg/proxy.conf"
+cp "$e2e/wg/proxy.conf" "$e2e/own.conf"
+run_ok run_full_check
+cmp -s "$e2e/wg/proxy.conf" "$e2e/own.conf" || fail "a Resolve section of the user's is left alone"
+[[ "$(restarts)" == "0" ]] || fail "nothing to restart for a user's own setting"
+
+# A name check can pass over IPv6 while IPv4, which address-based clients use, is dead.
+new_host no-ipv4 yes; write_proxy_conf "$merged"; IPV4_ANSWERS=no
+run_ok run_full_check
+grep -q 'перескан' "$e2e/out.log" || fail "a tunnel without IPv4 must not pass the check"
+
+run_full_install() (
+  # shellcheck source=../warp-wireproxy-native.sh
+  source "$ROOT_DIR/warp-wireproxy-native.sh"
+  fake_host
+  install_deps() { :; }
+  ensure_wireproxy_installed() { :; }
+  register_warp_account() {
+    printf '%s\n' 'private-key-value' > "$PRIVATE_KEY_FILE"
+    printf '%s' '{"config":{"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:8a00::1"}},"peers":[{"public_key":"peer-key-value","endpoint":{"host":"188.114.96.10:2408"}}]}}' > "$ACCOUNT_JSON"
+  }
+  main --endpoints '188.114.96.10:2408'
+)
+if [[ "${WARPWP_SKIP_PYTHON_TEST:-0}" != "1" ]]; then
+  new_host install-no-ipv6 no
+  run_ok run_full_install
+  expect_true "an install works where IPv6 does not answer" pinned
+  run_ok run_full_install
+  expect_true "a repeated install keeps names on IPv4" pinned
+  new_host install yes
+  run_ok run_full_install
+  grep -qx "$merged" "$e2e/wg/proxy.conf" || fail "an install writes both addresses on one line"
+  expect_false "an install prefers a working IPv6" pinned
+fi
 
 printf '[OK] native policy/stability/cache tests completed\n'
