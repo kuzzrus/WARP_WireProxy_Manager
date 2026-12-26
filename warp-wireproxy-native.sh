@@ -1245,10 +1245,7 @@ select_best_endpoint_native() {
     for slot in "${!wave[@]}"; do
       ep="${wave[$slot]}"
       result="$TMP_DIR/race/$slot/result.tsv"
-      if [[ -s "$result" ]]; then
-        cat "$result" >> "$RESULT_FILE"
-        remember_results "$result"
-      fi
+      if [[ -s "$result" ]]; then cat "$result" >> "$RESULT_FILE"; fi
       case "$(awk -F'\t' '{print $2 ":" $10}' "$result" 2>/dev/null || true)" in
         OK:MATCH) ok "$ep работает и соответствует policy"; good_count=$((good_count + 1)) ;;
         OK:*) warn "$ep работает, но не соответствует policy" ;;
@@ -1260,6 +1257,9 @@ select_best_endpoint_native() {
     if [[ "$tested" -ge "$RACE_FIRST" && "$good_count" -ge "$ENOUGH_GOOD" ]]; then break; fi
   done
   if [[ "$tested" -lt "$total" ]]; then log "Проверено кандидатов: $tested из $total (ранняя остановка)."; fi
+  # Не ответил никто — значит, скорее всего, нет сети у самого сервера: все адреса разом в плохие
+  # не попадают, иначе сбой на несколько минут исключал бы их на сутки.
+  if awk -F'\t' '$2=="OK"{found=1} END{exit !found}' "$RESULT_FILE"; then remember_results "$RESULT_FILE"; fi
   echo; echo "=== Результаты проверки ==="
   command -v column >/dev/null 2>&1 && column -t -s $'\t' "$RESULT_FILE" || cat "$RESULT_FILE"
   best_line="$(pick_best_line "$RESULT_FILE")"

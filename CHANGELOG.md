@@ -10,6 +10,9 @@
   the first 16 (current, three best cached, known ones, six random) instead of
   the first that works.
 - A current endpoint that wins again and answers again is not restarted.
+- A repair where nothing answers no longer marks every endpoint as bad: with the
+  shorter interval, a few minutes without network would have excluded them all
+  for a day.
 - Four more WARP ranges (188.114.100-103) are scanned.
 - `install-warp-check.sh` installed the v1.3.9 script; it installs this release.
 

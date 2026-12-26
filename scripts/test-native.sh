@@ -138,6 +138,17 @@ apply_best_line "$best_line"
   [[ -z "$(ls -A "$TMP_DIR/race")" ]] || fail "probe directories are removed after each wave"
 )
 
+# When nothing answers the server itself is likely offline: no endpoint may be written off for that.
+(
+  RACE_JOBS=8; MEMINFO_FILE=/dev/null; ss() { :; }
+  curl() { return 28; }
+  USE_CUSTOM_ENDPOINTS=1; CUSTOM_ENDPOINTS=("162.159.192.1:2408" "162.159.192.2:2408")
+  RESULT_FILE="$tmp_dir/offline-results.tsv"; CANDIDATES_FILE="$tmp_dir/offline-candidates.txt"
+  BAD_ENDPOINTS_FILE="$tmp_dir/offline.bad"; : > "$BAD_ENDPOINTS_FILE"
+  if (select_best_endpoint_native) >/dev/null 2>&1; then fail "a race with no answer must fail"; fi
+  [[ ! -s "$BAD_ENDPOINTS_FILE" ]] || fail "an outage must not mark endpoints as bad"
+)
+
 # A current endpoint that wins again and answers again is not restarted: that would only drop connections.
 (
   CHECK_ONLY=1; service_switched_off() { return 1; }
