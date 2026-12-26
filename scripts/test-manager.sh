@@ -89,8 +89,10 @@ NATIVE_BIN="/bin/false"
 NATIVE_LOCK_FILE="$tmp_dir/native.lock"
 ensure_flock() { :; }
 flock() { [[ "${1:-}" == "-w" ]] && return 75; return 0; }
-if acquire_maintenance_locks >/dev/null 2>&1; then fail "busy maintenance lock must fail"; else rc=$?; fi
-[[ "$rc" == "75" ]] || fail "busy maintenance lock must return code 75"
+for lock in acquire_check_lock acquire_native_lock; do
+  if "$lock" >/dev/null 2>&1; then fail "busy maintenance lock must fail ($lock)"; else rc=$?; fi
+  [[ "$rc" == "75" ]] || fail "busy maintenance lock must return code 75 ($lock)"
+done
 
 # A removal refused because a check is running leaves its scheduler in place.
 (
