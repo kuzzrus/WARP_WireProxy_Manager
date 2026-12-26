@@ -8,7 +8,7 @@
 
 set -Eeuo pipefail
 
-RELEASE_TAG="${WARPWP_RELEASE_TAG:-v1.3.9}"
+RELEASE_TAG="${WARPWP_RELEASE_TAG:-v1.3.13}"
 RELEASE_BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$RELEASE_TAG"
 SCRIPT_URL="$RELEASE_BASE/warp-wireproxy-native.sh"
 SELF_URL="$RELEASE_BASE/install-warp-check.sh"
@@ -21,7 +21,7 @@ LOCAL_SCRIPT="${WARPWP_LOCAL_SCRIPT:-/usr/local/bin/warp-wireproxy-native.sh}"
 CRON_FILE="${WARPWP_CRON_FILE:-/etc/cron.d/warp-wireproxy-check}"
 LOG_FILE="${WARPWP_LOG_FILE:-/var/log/warp-check.log}"
 SCAN_COUNT="25"
-CRON_SCHEDULE="*/10 * * * *"
+CRON_SCHEDULE="*/2 * * * *"
 LOCK_FILE="${WARPWP_CHECK_LOCK_FILE:-/var/lock/warpwp-check.lock}"
 ADMIN_LOCK_FILE="${WARPWP_ADMIN_LOCK_FILE:-/var/lock/warpwp-admin.lock}"
 ADMIN_LOCK_TIMEOUT="${WARPWP_ADMIN_LOCK_TIMEOUT:-30}"
