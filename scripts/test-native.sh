@@ -434,10 +434,20 @@ run_ok run_full_check
 cmp -s "$e2e/wg/proxy.conf" "$e2e/own.conf" || fail "a Resolve section of the user's is left alone"
 [[ "$(restarts)" == "0" ]] || fail "nothing to restart for a user's own setting"
 
-# A name check can pass over IPv6 while IPv4, which address-based clients use, is dead.
+# A scan judges by name, so 1.1.1.1 alone must not start one: it would restart the proxy at every check.
 new_host no-ipv4 yes; write_proxy_conf "$merged"; IPV4_ANSWERS=no
 run_ok run_full_check
-grep -q 'перескан' "$e2e/out.log" || fail "a tunnel without IPv4 must not pass the check"
+grep -q 'IPv4 через WARP не отвечает' "$e2e/out.log" || fail "a silent IPv4 address must be reported"
+if grep -q 'перескан' "$e2e/out.log"; then fail "1.1.1.1 alone must not start a scan"; fi
+[[ "$(restarts)" == "0" ]] || fail "1.1.1.1 alone must not restart the proxy"
+
+# With IPv6 missing too, the repair still has to leave names on IPv4: the scan has just shown IPv4 works.
+new_host no-ipv4-no-ipv6 no; write_proxy_conf "$merged"; IPV4_ANSWERS=no
+run_ok run_full_check
+expect_true "a repair moves names to IPv4 even when 1.1.1.1 is silent" pinned
+settled="$(restarts)"
+run_ok run_full_check
+[[ "$(restarts)" == "$settled" ]] || fail "the next check must leave the repaired proxy alone"
 
 run_full_install() (
   # shellcheck source=../warp-wireproxy-native.sh

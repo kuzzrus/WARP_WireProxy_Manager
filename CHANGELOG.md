@@ -9,8 +9,8 @@
   install and every `--check` decide which family names use: IPv6 while it answers
   through the tunnel, otherwise IPv4 (a marked `[Resolve]` section, removed once
   IPv6 answers again). A `[Resolve]` section of your own is left alone.
-- Endpoints are judged over IPv4, as before, and the health check asks for IPv4
-  explicitly.
+- Endpoints are judged over IPv4, as before. A healthy check also asks for IPv4
+  explicitly and logs a warning when it does not answer.
 
 ## v1.3.11 — Stop holds during a check (warpwp 1.3.11, native 1.2.8)
 
