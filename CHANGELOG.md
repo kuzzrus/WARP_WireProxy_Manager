@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.12 — IPv6 through wireproxy (warpwp 1.3.12, native 1.2.9)
+
+- wireproxy reads only the first `Address` line, and the IPv4 and IPv6 addresses
+  were written on two, so the proxy never had IPv6. New configs put both on one
+  line.
+- `--check` merges the two lines in installed configs, restarting wireproxy once.
+  Names with an IPv6 address then go over IPv6; where IPv6 does not answer through
+  the tunnel, they stay on IPv4 (`ResolveStrategy = ipv4`).
+
 ## v1.3.11 — Stop holds during a check (warpwp 1.3.11, native 1.2.8)
 
 - A service switched off while `--check` or a repair scan is running stays off:

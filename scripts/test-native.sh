@@ -236,6 +236,14 @@ SH
   arg_value() { awk -v key="$1" '$0==key {getline; print; exit}' "$WARPWP_FAKE_ARGS"; }
   [[ "$(arg_value -n):$(arg_value -jt):$(arg_value -tun-ping-count):$(arg_value -node)" == "2:4:7:HEL,ARN" ]] || fail "WARPSCOUT arguments"
   [[ "$(cut -f1 <<< "$APPLIED_LINE")" == "162.159.192.9:2408" ]] || fail "WARPSCOUT selected endpoint"
+
+  # wireproxy reads only the first Address line, so new configs put both addresses on one.
+  printf '%s\n' '{"config":{"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:8a00::1"}}}}' > "$ACCOUNT_JSON"
+  WARP_CONF="$tmp_dir/written-warp.conf"; PROXY_CONF="$tmp_dir/written-proxy.conf"; LEGACY_WARP_CONF="$tmp_dir/written-legacy.conf"
+  write_configs >/dev/null || fail "write_configs"
+  for written in "$PROXY_CONF" "$WARP_CONF"; do
+    [[ "$(grep '^Address' "$written")" == 'Address = 172.16.0.2/32, 2606:4700:110:8a00::1/128' ]] || fail "one Address line in $(basename "$written")"
+  done
 fi
 
 expect_true "valid IPv4 endpoint" valid_scanned_endpoint 162.159.192.1:2408
@@ -317,7 +325,10 @@ run_full_check() (
   }
   curl() {
     local conf="$PROXY_CONF" arg
-    for arg in "$@"; do [[ "$arg" == "socks5h://127.0.0.1:$SCAN_SOCKS_PORT" ]] && conf="$SCAN_PROXY_CONF"; done
+    for arg in "$@"; do
+      [[ "$arg" == "socks5h://127.0.0.1:$SCAN_SOCKS_PORT" ]] && conf="$SCAN_PROXY_CONF"
+      if [[ "$arg" == "$TEST6_URL" && "${IPV6_ANSWERS:-yes}" == "no" ]]; then return 28; fi
+    done
     if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
     grep -q '188.114.96.10:2408' "$conf" || return 28
     # The first request after the switch fails, like a handshake that is not up yet.
@@ -358,5 +369,35 @@ if grep -q '^restart wireproxy\|^start wireproxy' "$e2e/systemctl.log"; then fai
 full_check enabled final 1
 grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "a failed final check must restore the endpoint"
 [[ "$(grep -c '^restart wireproxy' "$e2e/systemctl.log")" == "1" ]] || fail "the rollback restarted a service stopped during the final check"
+
+# Configs written before 1.2.9 carry the addresses on two lines, of which wireproxy reads only the first.
+run_old_config_check() {
+  set +e
+  run_full_check > "$e2e/out.log" 2>&1
+  check_rc=$?
+  set -e
+  [[ "$check_rc" == "0" ]] || { cat "$e2e/out.log" >&2; fail "--check on an old config (IPv6 $IPV6_ANSWERS) exited with $check_rc"; }
+}
+old_config_check() {
+  SERVICE_STATE=enabled; STOP_AT=""; IPV6_ANSWERS="$1"
+  e2e="$tmp_dir/old-config-$1"
+  mkdir -p "$e2e/wg"
+  printf '%s\n' '[Interface]' 'Address = 172.16.0.2/32' 'Address = 2606:4700:110:8a00::1/128' '' '[Peer]' 'Endpoint = 188.114.96.10:2408' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
+  : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
+  run_old_config_check
+  grep -qx 'Address = 172.16.0.2/32, 2606:4700:110:8a00::1/128' "$e2e/wg/proxy.conf" || fail "--check must put both addresses on one line"
+  [[ "$(grep -c '^Address' "$e2e/wg/proxy.conf")" == "1" ]] || fail "--check must drop the second Address line"
+}
+restarts() { grep -c '^restart wireproxy' "$e2e/systemctl.log" || true; }
+
+old_config_check yes
+[[ "$(restarts)" == "1" ]] || fail "merging the addresses restarts wireproxy once"
+if grep -q 'ResolveStrategy' "$e2e/wg/proxy.conf"; then fail "a working IPv6 must stay preferred"; fi
+run_old_config_check
+[[ "$(restarts)" == "1" ]] || fail "a merged config must not be rewritten again"
+
+old_config_check no
+grep -qx 'ResolveStrategy = ipv4' "$e2e/wg/proxy.conf" || fail "without IPv6 in the tunnel names must stay on IPv4"
+[[ "$(restarts)" == "2" ]] || fail "going back to IPv4 takes one more restart"
 
 printf '[OK] native policy/stability/cache tests completed\n'
