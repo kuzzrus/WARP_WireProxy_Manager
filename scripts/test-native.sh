@@ -198,11 +198,50 @@ apply_best_line "$best_line"
   grep -qx 'SHELL=/bin/bash' "$CRON_FILE" || fail "the rest of the cron file stays"
   staged=("$tmp_dir"/cron-default*)
   [[ "${#staged[@]}" == "1" ]] || fail "no staged copies are left behind"
-  for own in "*/30 * * * * $old" '*/10 * * * * root /usr/local/bin/something-else.sh'; do
+  # Rewritten once: ten minutes set back by hand afterwards stays.
+  sed -i 's#^\*/2 #*/10 #' "$CRON_FILE"
+  speed_up_schedule >/dev/null 2>&1 || fail "schedule set back by hand"
+  grep -qxF "*/10 * * * * $old" "$CRON_FILE" || fail "a schedule set back by hand is left alone"
+  for own in "*/30 * * * * $old" '*/10 * * * * root /usr/local/bin/something-else.sh' \
+    '*/10 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --avoid-node DME'; do
     printf '%s\n' "$own" > "$CRON_FILE"
     speed_up_schedule >/dev/null 2>&1 || fail "schedule of the user's own"
     grep -qxF "$own" "$CRON_FILE" || fail "a schedule of the user's own is left alone"
   done
+)
+
+# A working current endpoint is kept in a repair unless another one lost fewer probes.
+(
+  CHECK_ONLY=1; POLICY_MODE=prefer
+  get_current_endpoint() { printf '%s' '162.159.192.1:2408'; }
+  results="$tmp_dir/keep.tsv"
+  row='%s\tOK\t%s\t-\tHEL\tDE\ton\t%s\t1\tMATCH\tnative\n'
+  # shellcheck disable=SC2059
+  printf "$row" 162.159.192.2:2408 0.1 0 162.159.192.1:2408 0.9 0 > "$results"
+  [[ "$(pick_best_line "$results" | cut -f1)" == "162.159.192.1:2408" ]] || fail "a current endpoint without loss is kept over a faster one"
+  CHECK_ONLY=0
+  [[ "$(pick_best_line "$results" | cut -f1)" == "162.159.192.2:2408" ]] || fail "an install takes the fastest"
+  CHECK_ONLY=1
+  # shellcheck disable=SC2059
+  printf "$row" 162.159.192.2:2408 0.9 0 162.159.192.1:2408 0.1 20 > "$results"
+  [[ "$(pick_best_line "$results" | cut -f1)" == "162.159.192.2:2408" ]] || fail "a lossy current endpoint gives way"
+)
+
+# The race ends early: with a current endpoint that answers, and on a small server after two short waves.
+(
+  RACE_JOBS=2; ENOUGH_GOOD=10; MEMINFO_FILE=/dev/null; ss() { :; }
+  curl() { printf 'warp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'; }
+  apply_best_line() { :; }
+  USE_CUSTOM_ENDPOINTS=1
+  CUSTOM_ENDPOINTS=(162.159.192.{1..6}:2408)
+  RESULT_FILE="$tmp_dir/early-results.tsv"; CANDIDATES_FILE="$tmp_dir/early-candidates.txt"
+  CHECK_ONLY=1; get_current_endpoint() { printf '%s' '162.159.192.1:2408'; }
+  select_best_endpoint_native > "$tmp_dir/early.log" 2>&1 || fail "race with a working current endpoint"
+  grep -q 'Проверено кандидатов: 2 из 6' "$tmp_dir/early.log" || fail "a current endpoint without loss ends the race"
+  CHECK_ONLY=0; ENOUGH_GOOD=1; RACE_JOBS=8
+  MEMINFO_FILE="$tmp_dir/small.meminfo"; printf 'MemAvailable: 10000 kB\n' > "$MEMINFO_FILE"
+  select_best_endpoint_native > "$tmp_dir/early.log" 2>&1 || fail "race on a small server"
+  grep -q 'Проверено кандидатов: 2 из 6' "$tmp_dir/early.log" || fail "a small server stops after two waves"
 )
 
 RESULT_FILE="$tmp_dir/results.tsv"
@@ -448,7 +487,7 @@ full_check() {
   mkdir -p "$e2e/wg"
   printf '%s\n' '[Peer]' 'Endpoint = 162.159.192.1:1111' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
   : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
-  printf '%s\n' '*/10 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check' > "$e2e/wg/cron"
+  printf '%s\n' '*/10 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --enough-good 1' > "$e2e/wg/cron"
   # Not in a condition: the script relies on its own set -e.
   set +e
   run_full_check > "$e2e/out.log" 2>&1
@@ -523,6 +562,12 @@ IPV6_ANSWERS=no; run_ok run_full_check
 expect_true "IPv6 that stops answering later keeps names on IPv4" pinned
 if grep -q 'перескан' "$e2e/out.log"; then fail "losing IPv6 must not start an endpoint scan"; fi
 [[ "$(grep -c '^\[Resolve\]' "$e2e/wg/proxy.conf")" == "1" ]] || fail "one Resolve section at a time"
+# A failed retry waits another hour: each probe of a dead IPv6 is long and holds the check lock.
+restarts_before="$(restarts)"
+touch -d '2 hours ago' "$e2e/wg/proxy.conf"
+run_ok run_full_check
+[[ -n "$(find "$e2e/wg/proxy.conf" -mmin -60)" ]] || fail "a failed IPv6 retry is not repeated for an hour"
+[[ "$(restarts)" == "$restarts_before" ]] || fail "a failed IPv6 retry restarts nothing"
 
 new_host own-resolve no; write_proxy_conf "$merged"
 printf '%s\n' '[Resolve]' 'ResolveStrategy = ipv4' >> "$e2e/wg/proxy.conf"

@@ -345,6 +345,7 @@ install_cron_file() {
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+# warpwp: расписание задано, --check его больше не меняет
 $CRON_SCHEDULE root $CHECK_CMD >> $LOG_FILE 2>&1
 EOF_CRON
     chmod 0644 "$tmp_cron"
@@ -408,7 +409,7 @@ usage() {
 
 Опции:
   --scan-count <число>      Сколько endpoint'ов проверять при поломке. По умолчанию: 25
-  --schedule "cron"         Расписание cron. По умолчанию: */10 * * * *
+  --schedule "cron"         Расписание cron. По умолчанию: */2 * * * *
   --remove                  Удалить cron-задачу, локальный скрипт не удалять
   -h, --help                Показать справку
 
