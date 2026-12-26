@@ -328,8 +328,9 @@ fake_host() {
       if [[ "$arg" == https://* ]]; then url="$arg"; fi
     done
     # Like wireproxy: with both addresses, names go over IPv6 unless the config keeps them on IPv4.
-    if [[ "${IPV6_ANSWERS:-yes}" == "no" ]]; then
-      if [[ "$url" == "$TEST6_URL" ]]; then return 28; fi
+    # "literal": the IPv6 test address answers while sites over IPv6 do not.
+    if [[ "${IPV6_ANSWERS:-yes}" != "yes" ]]; then
+      if [[ "$url" == "$TEST6_URL" && "$IPV6_ANSWERS" == "no" ]]; then return 28; fi
       if [[ "$url" == "$TEST_URL" ]] && grep -q '^Address = .*:' "$conf" && ! grep -qx 'ResolveStrategy = ipv4' "$conf"; then return 28; fi
     fi
     if [[ "${IPV4_ANSWERS:-yes}" == "no" && "$url" == "$TEST4_URL" ]]; then return 28; fi
@@ -420,6 +421,9 @@ run_ok run_full_check
 [[ "$(restarts)" == "2" ]] || fail "a missing IPv6 must not restart wireproxy at every check"
 if grep -q 'перескан' "$e2e/out.log"; then fail "names kept on IPv4 must not look like a dead tunnel"; fi
 IPV6_ANSWERS=yes; run_ok run_full_check
+expect_true "IPv6 is not tried again within an hour of a change" pinned
+touch -d '2 hours ago' "$e2e/wg/proxy.conf"
+run_ok run_full_check
 expect_false "IPv6 that answers again is used again" pinned
 [[ "$(restarts)" == "3" ]] || fail "turning IPv6 back on takes one restart"
 IPV6_ANSWERS=no; run_ok run_full_check
@@ -433,6 +437,15 @@ cp "$e2e/wg/proxy.conf" "$e2e/own.conf"
 run_ok run_full_check
 cmp -s "$e2e/wg/proxy.conf" "$e2e/own.conf" || fail "a Resolve section of the user's is left alone"
 [[ "$(restarts)" == "0" ]] || fail "nothing to restart for a user's own setting"
+
+# The test address can answer while sites fail over IPv6: that must cost neither the endpoint nor an install.
+new_host names-fail literal; write_proxy_conf "$merged"
+run_ok run_full_check
+expect_true "sites failing over IPv6 move names to IPv4" pinned
+if grep -q 'перескан' "$e2e/out.log"; then fail "IPv6 alone must not start a scan"; fi
+[[ "$(restarts)" == "1" ]] || fail "falling back takes one restart"
+run_ok run_full_check
+[[ "$(restarts)" == "1" ]] || fail "the next check must not go back to IPv6 yet"
 
 # A scan judges by name, so 1.1.1.1 alone must not start one: it would restart the proxy at every check.
 new_host no-ipv4 yes; write_proxy_conf "$merged"; IPV4_ANSWERS=no
@@ -467,6 +480,9 @@ if [[ "${WARPWP_SKIP_PYTHON_TEST:-0}" != "1" ]]; then
   expect_true "an install works where IPv6 does not answer" pinned
   run_ok run_full_install
   expect_true "a repeated install keeps names on IPv4" pinned
+  new_host install-names-fail literal
+  run_ok run_full_install
+  expect_true "an install survives IPv6 that fails for sites" pinned
   new_host install yes
   run_ok run_full_install
   grep -qx "$merged" "$e2e/wg/proxy.conf" || fail "an install writes both addresses on one line"

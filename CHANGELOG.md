@@ -9,6 +9,8 @@
   install and every `--check` decide which family names use: IPv6 while it answers
   through the tunnel, otherwise IPv4 (a marked `[Resolve]` section, removed once
   IPv6 answers again). A `[Resolve]` section of your own is left alone.
+- A site that does not open while names use IPv6 moves them to IPv4 before any
+  endpoint change. IPv6 is then not tried again for an hour.
 - Endpoints are judged over IPv4, as before. A healthy check also asks for IPv4
   explicitly and logs a warning when it does not answer.
 
