@@ -18,6 +18,11 @@
   check instead of giving up.
 - IPv6 that keeps failing through the tunnel is tried again once an hour, not on
   every check.
+- A short interruption no longer restarts the proxy through the IPv4 fall-back:
+  names move to IPv4 only while IPv4 itself answers, and nothing is restarted
+  when the site already opens again.
+- Removal waits for a running check before it touches the scheduler, so a
+  refused removal leaves the health check in place.
 - Four more WARP ranges (188.114.100-103) are scanned.
 - `install-warp-check.sh` installed the v1.3.9 script; it installs this release.
 

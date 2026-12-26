@@ -466,6 +466,13 @@ fake_host() {
     if [[ "${IPV4_ANSWERS:-yes}" == "no" && "$url" == "$TEST4_URL" ]]; then return 28; fi
     if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
     grep -q '188.114.96.10:2408' "$conf" || return 28
+    # An interruption: after SILENT_AFTER requests the live proxy answers none of the next SILENT_LIVE.
+    if [[ "$conf" == "$PROXY_CONF" && -n "${SILENT_LIVE:-}" ]]; then
+      local seen
+      seen=$(($(cat "$e2e/silent" 2>/dev/null || echo 0) + 1))
+      echo "$seen" > "$e2e/silent"
+      if ((seen > ${SILENT_AFTER:-0} && seen <= ${SILENT_AFTER:-0} + SILENT_LIVE)); then return 28; fi
+    fi
     # The first request after the switch fails, like a handshake that is not up yet.
     if [[ "$conf" == "$PROXY_CONF" && ! -e "$e2e/handshake-up" ]]; then : > "$e2e/handshake-up"; return 28; fi
     # A Stop during the final check leaves nothing answering.
@@ -599,6 +606,17 @@ expect_true "a repair moves names to IPv4 even when 1.1.1.1 is silent" pinned
 settled="$(restarts)"
 run_ok run_full_check
 [[ "$(restarts)" == "$settled" ]] || fail "the next check must leave the repaired proxy alone"
+
+# A tunnel that goes silent for a moment and comes back is neither restarted nor moved to IPv4: not
+# during the IPv6 probe, not before the fall-back to IPv4, and not when the race runs.
+for blip in '2 6' '0 5' '0 9'; do
+  new_host "blip-${blip/ /-}" yes; write_proxy_conf "$merged"
+  SILENT_AFTER="${blip% *}"; SILENT_LIVE="${blip#* }"
+  run_ok run_full_check
+  SILENT_AFTER=""; SILENT_LIVE=""
+  [[ "$(restarts)" == "0" ]] || fail "a tunnel back by itself must not be restarted (silent: $blip)"
+  expect_false "a tunnel back by itself keeps IPv6 (silent: $blip)" pinned
+done
 
 run_full_install() (
   # shellcheck source=../warp-wireproxy-native.sh

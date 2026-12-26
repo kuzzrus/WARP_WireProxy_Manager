@@ -92,6 +92,17 @@ flock() { [[ "${1:-}" == "-w" ]] && return 75; return 0; }
 if acquire_maintenance_locks >/dev/null 2>&1; then fail "busy maintenance lock must fail"; else rc=$?; fi
 [[ "$rc" == "75" ]] || fail "busy maintenance lock must return code 75"
 
+# A removal refused because a check is running leaves its scheduler in place.
+(
+  need_root() { :; }
+  removed=""
+  remove_timer_check_quiet() { removed+=timer; }
+  remove_cron_check() { removed+=cron; }
+  systemctl() { :; }
+  if remove_safe <<<'y' >/dev/null 2>&1; then fail "removal must not go past a running check"; fi
+  [[ -z "$removed" ]] || fail "a refused removal must not touch the scheduler"
+)
+
 # Even explicitly cleaning legacy system WARP must never flush numeric table
 # 51820: wg-quick may have assigned it to an unrelated wg0 tunnel.
 acquire_admin_lock() { :; }
