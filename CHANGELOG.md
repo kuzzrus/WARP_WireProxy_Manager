@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.3.13 — faster endpoint repair, raced in parallel (warpwp 1.3.13, native 1.2.10)
+
+- The scheduled check runs every 2 minutes instead of every 10. The next
+  `--check` rewrites the default cron line of older installs, once; a schedule of
+  your own and an existing systemd timer stay (`warpwp --install-timer 2`).
+- A repair probes candidates at the same time, each through its own temporary
+  wireproxy (up to 8 at once, fewer where memory is short), instead of one after
+  another. The first two waves are probed in full (16 candidates at 8 at once:
+  current, three best cached, known ones, six random).
+- A repair keeps the current endpoint unless another one lost fewer probes, so a
+  tunnel that recovered is neither moved nor restarted.
+- A repair where nothing answers no longer marks every endpoint as bad: with the
+  shorter interval, a few minutes without network would have excluded them all
+  for a day.
+- A manual scan, an install and removal wait up to two minutes for a running
+  check instead of giving up.
+- IPv6 that keeps failing through the tunnel is tried again once an hour, not on
+  every check.
+- A short interruption no longer restarts the proxy through the IPv4 fall-back:
+  names move to IPv4 only while IPv4 itself answers, and nothing is restarted
+  when the site already opens again.
+- Removal waits for a running check before it touches the scheduler, so a
+  refused removal leaves the health check in place.
+- Four more WARP ranges (188.114.100-103) are scanned.
+- `install-warp-check.sh` installed the v1.3.9 script; it installs this release.
+
 ## v1.3.12 — IPv6 through wireproxy (warpwp 1.3.12, native 1.2.9)
 
 - wireproxy reads only the first `Address` line, and the IPv4 and IPv6 addresses

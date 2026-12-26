@@ -115,6 +115,135 @@ apply_best_line "$best_line"
 [[ "$PROD_RESTARTS" == "1" ]] || fail "apply_best_line must restart production exactly once"
 [[ "$PROD_SET_ENDPOINT_CALLS" == "1" ]] || fail "apply_best_line must write the winner into production exactly once"
 
+# Candidates are probed at the same time, and the best of them wins, not the first that works.
+(
+  RACE_JOBS=8; MEMINFO_FILE=/dev/null; ss() { :; }
+  curl() {
+    case "$(grep '^Endpoint' "$SCAN_PROXY_CONF")" in
+      *192.1:2408) printf 'warp=on\n__TIME_TOTAL__=0.900000\n__HTTP_CODE__=200\n' ;;
+      *192.2:2408) return 28 ;;
+      *) printf 'warp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n' ;;
+    esac
+  }
+  USE_CUSTOM_ENDPOINTS=1; CUSTOM_ENDPOINTS=("162.159.192.1:2408" "162.159.192.2:2408" "162.159.192.3:2408")
+  RESULT_FILE="$tmp_dir/race-results.tsv"; CANDIDATES_FILE="$tmp_dir/race-candidates.txt"
+  APPLIED=""; set_endpoint() { APPLIED="$APPLIED$1"; }
+  PROD_RESTARTS=0
+  select_best_endpoint_native >/dev/null 2>&1 || fail "endpoint race"
+  [[ "$APPLIED" == "162.159.192.3:2408" ]] || fail "the race must apply the best candidate once, got '$APPLIED'"
+  [[ "$PROD_RESTARTS" == "1" ]] || fail "a race restarts production once"
+  grep -q '^162.159.192.1:2408' "$GOOD_ENDPOINTS_FILE" || fail "every working candidate is remembered as good"
+  grep -q '^162.159.192.3:2408' "$GOOD_ENDPOINTS_FILE" || fail "the winner is remembered as good"
+  grep -q '^162.159.192.2:2408' "$BAD_ENDPOINTS_FILE" || fail "a silent candidate is remembered as bad"
+  [[ -z "$(ls -A "$TMP_DIR/race")" ]] || fail "probe directories are removed after each wave"
+)
+
+# When nothing answers the server itself is likely offline: no endpoint may be written off for that.
+(
+  RACE_JOBS=8; MEMINFO_FILE=/dev/null; ss() { :; }
+  curl() { return 28; }
+  USE_CUSTOM_ENDPOINTS=1; CUSTOM_ENDPOINTS=("162.159.192.1:2408" "162.159.192.2:2408")
+  RESULT_FILE="$tmp_dir/offline-results.tsv"; CANDIDATES_FILE="$tmp_dir/offline-candidates.txt"
+  BAD_ENDPOINTS_FILE="$tmp_dir/offline.bad"; : > "$BAD_ENDPOINTS_FILE"
+  if (select_best_endpoint_native) >/dev/null 2>&1; then fail "a race with no answer must fail"; fi
+  [[ ! -s "$BAD_ENDPOINTS_FILE" ]] || fail "an outage must not mark endpoints as bad"
+)
+
+# A current endpoint that wins again and answers again is not restarted: that would only drop connections.
+(
+  CHECK_ONLY=1; service_switched_off() { return 1; }
+  get_current_endpoint() { printf '%s' '162.159.192.3:2408'; }
+  probe_warp() { return 0; }
+  APPLIED=""; set_endpoint() { APPLIED="$APPLIED$1"; }
+  PROD_RESTARTS=0
+  winner=$'162.159.192.3:2408\tOK\t0.100000\t1.1.1.1\tHEL\tDE\ton\t0\t1\tMATCH\tnative'
+  apply_best_line "$winner" >/dev/null 2>&1 || fail "keeping the current endpoint"
+  [[ "$PROD_RESTARTS:$APPLIED" == "0:" ]] || fail "a current endpoint that answers again is left running"
+  probe_warp() { return 1; }
+  apply_best_line "$winner" >/dev/null 2>&1 || fail "restarting the current endpoint"
+  [[ "$PROD_RESTARTS" == "1" ]] || fail "a current endpoint that stays silent is restarted"
+)
+
+# The first candidates are raced together, so they include random ones next to the cached and known.
+(
+  USE_CUSTOM_ENDPOINTS=0; SCAN_COUNT=25; RACE_RANDOM=6
+  CANDIDATES_FILE="$tmp_dir/order.txt"
+  GOOD_ENDPOINTS_FILE="$tmp_dir/order.good"; BAD_ENDPOINTS_FILE="$tmp_dir/order.bad"
+  for i in 1 2 3 4 5; do printf '10.0.0.%s:2408\t0.%s\tHEL\tDE\t1\t0\t1\tnative\n' "$i" "$i"; done > "$GOOD_ENDPOINTS_FILE"
+  get_current_endpoint() { printf '%s' '10.0.0.99:2408'; }
+  generate_endpoint_candidates >/dev/null 2>&1
+  [[ "$(sed -n '1,4p' "$CANDIDATES_FILE" | paste -sd,)" == "10.0.0.99:2408,10.0.0.1:2408,10.0.0.2:2408,10.0.0.3:2408" ]] || fail "current and three best cached come first"
+  [[ "$(sed -n '5,10p' "$CANDIDATES_FILE" | grep -c -e cloudflareclient -e '^162\.159\.' -e '^188\.114\.')" == "6" ]] || fail "then the known endpoints"
+  [[ "$(sed -n '11,16p' "$CANDIDATES_FILE" | grep -vc '^10\.0\.0\.')" == "6" ]] || fail "then random ones"
+  [[ "$(sed -n '17,18p' "$CANDIDATES_FILE" | paste -sd,)" == "10.0.0.4:2408,10.0.0.5:2408" ]] || fail "the rest of the cache follows"
+  [[ "$(wc -l < "$CANDIDATES_FILE" | tr -d ' ')" == "37" ]] || fail "--scan-count random candidates in all"
+)
+
+# A small server probes fewer candidates at a time.
+(
+  MEMINFO_FILE="$tmp_dir/meminfo"
+  for pair in '1200000:8' '200000:4' '10000:1'; do
+    printf 'MemAvailable:    %s kB\n' "${pair%:*}" > "$MEMINFO_FILE"
+    [[ "$(race_jobs)" == "${pair#*:}" ]] || fail "race_jobs with ${pair%:*} kB available"
+  done
+)
+
+# Only the default ten minute schedule of older installs is rewritten.
+(
+  CRON_FILE="$tmp_dir/cron-default"
+  old='root flock -n /var/lock/warpwp-check.lock /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --enough-good 1 >> /var/log/warp-check.log 2>&1'
+  printf '%s\n' 'SHELL=/bin/bash' '' "*/10 * * * * $old" > "$CRON_FILE"
+  speed_up_schedule >/dev/null 2>&1 || fail "schedule migration"
+  grep -qxF "*/2 * * * * $old" "$CRON_FILE" || fail "the default ten minute schedule becomes two minutes"
+  grep -qx 'SHELL=/bin/bash' "$CRON_FILE" || fail "the rest of the cron file stays"
+  staged=("$tmp_dir"/cron-default*)
+  [[ "${#staged[@]}" == "1" ]] || fail "no staged copies are left behind"
+  # Rewritten once: ten minutes set back by hand afterwards stays.
+  sed -i 's#^\*/2 #*/10 #' "$CRON_FILE"
+  speed_up_schedule >/dev/null 2>&1 || fail "schedule set back by hand"
+  grep -qxF "*/10 * * * * $old" "$CRON_FILE" || fail "a schedule set back by hand is left alone"
+  for own in "*/30 * * * * $old" '*/10 * * * * root /usr/local/bin/something-else.sh' \
+    '*/10 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --avoid-node DME'; do
+    printf '%s\n' "$own" > "$CRON_FILE"
+    speed_up_schedule >/dev/null 2>&1 || fail "schedule of the user's own"
+    grep -qxF "$own" "$CRON_FILE" || fail "a schedule of the user's own is left alone"
+  done
+)
+
+# A working current endpoint is kept in a repair unless another one lost fewer probes.
+(
+  CHECK_ONLY=1; POLICY_MODE=prefer
+  get_current_endpoint() { printf '%s' '162.159.192.1:2408'; }
+  results="$tmp_dir/keep.tsv"
+  row='%s\tOK\t%s\t-\tHEL\tDE\ton\t%s\t1\tMATCH\tnative\n'
+  # shellcheck disable=SC2059
+  printf "$row" 162.159.192.2:2408 0.1 0 162.159.192.1:2408 0.9 0 > "$results"
+  [[ "$(pick_best_line "$results" | cut -f1)" == "162.159.192.1:2408" ]] || fail "a current endpoint without loss is kept over a faster one"
+  CHECK_ONLY=0
+  [[ "$(pick_best_line "$results" | cut -f1)" == "162.159.192.2:2408" ]] || fail "an install takes the fastest"
+  CHECK_ONLY=1
+  # shellcheck disable=SC2059
+  printf "$row" 162.159.192.2:2408 0.9 0 162.159.192.1:2408 0.1 20 > "$results"
+  [[ "$(pick_best_line "$results" | cut -f1)" == "162.159.192.2:2408" ]] || fail "a lossy current endpoint gives way"
+)
+
+# The race ends early: with a current endpoint that answers, and on a small server after two short waves.
+(
+  RACE_JOBS=2; ENOUGH_GOOD=10; MEMINFO_FILE=/dev/null; ss() { :; }
+  curl() { printf 'warp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'; }
+  apply_best_line() { :; }
+  USE_CUSTOM_ENDPOINTS=1
+  CUSTOM_ENDPOINTS=(162.159.192.{1..6}:2408)
+  RESULT_FILE="$tmp_dir/early-results.tsv"; CANDIDATES_FILE="$tmp_dir/early-candidates.txt"
+  CHECK_ONLY=1; get_current_endpoint() { printf '%s' '162.159.192.1:2408'; }
+  select_best_endpoint_native > "$tmp_dir/early.log" 2>&1 || fail "race with a working current endpoint"
+  grep -q 'Проверено кандидатов: 2 из 6' "$tmp_dir/early.log" || fail "a current endpoint without loss ends the race"
+  CHECK_ONLY=0; ENOUGH_GOOD=1; RACE_JOBS=8
+  MEMINFO_FILE="$tmp_dir/small.meminfo"; printf 'MemAvailable: 10000 kB\n' > "$MEMINFO_FILE"
+  select_best_endpoint_native > "$tmp_dir/early.log" 2>&1 || fail "race on a small server"
+  grep -q 'Проверено кандидатов: 2 из 6' "$tmp_dir/early.log" || fail "a small server stops after two waves"
+)
+
 RESULT_FILE="$tmp_dir/results.tsv"
 printf '%s\n' \
   $'fast-fallback:2408\tOK\t0.050000\t1.1.1.1\tDME\tRU\ton\t0\t1\tMISMATCH\tnative' \
@@ -303,6 +432,7 @@ fake_host() {
   LEGACY_WARP_CONF="$WG_DIR/warp.conf"; ACCOUNT_JSON="$WG_DIR/account"; PRIVATE_KEY_FILE="$WG_DIR/key"
   GOOD_ENDPOINTS_FILE="$WG_DIR/good"; BAD_ENDPOINTS_FILE="$WG_DIR/bad"; SERVICE_FILE="$WG_DIR/unit"
   INSTALL_BACKUP_ROOT="$e2e/backup"; QUICK_CHECK_RETRY_DELAY=0; STABILITY_PROBES=3
+  CRON_FILE="$WG_DIR/cron"
   require_root() { :; }
   check_deps_light() { :; }
   acquire_internal_lock() { :; }
@@ -336,6 +466,13 @@ fake_host() {
     if [[ "${IPV4_ANSWERS:-yes}" == "no" && "$url" == "$TEST4_URL" ]]; then return 28; fi
     if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
     grep -q '188.114.96.10:2408' "$conf" || return 28
+    # An interruption: after SILENT_AFTER requests the live proxy answers none of the next SILENT_LIVE.
+    if [[ "$conf" == "$PROXY_CONF" && -n "${SILENT_LIVE:-}" ]]; then
+      local seen
+      seen=$(($(cat "$e2e/silent" 2>/dev/null || echo 0) + 1))
+      echo "$seen" > "$e2e/silent"
+      if ((seen > ${SILENT_AFTER:-0} && seen <= ${SILENT_AFTER:-0} + SILENT_LIVE)); then return 28; fi
+    fi
     # The first request after the switch fails, like a handshake that is not up yet.
     if [[ "$conf" == "$PROXY_CONF" && ! -e "$e2e/handshake-up" ]]; then : > "$e2e/handshake-up"; return 28; fi
     # A Stop during the final check leaves nothing answering.
@@ -357,6 +494,7 @@ full_check() {
   mkdir -p "$e2e/wg"
   printf '%s\n' '[Peer]' 'Endpoint = 162.159.192.1:1111' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
   : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
+  printf '%s\n' '*/10 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --enough-good 1' > "$e2e/wg/cron"
   # Not in a condition: the script relies on its own set -e.
   set +e
   run_full_check > "$e2e/out.log" 2>&1
@@ -366,6 +504,7 @@ full_check() {
 }
 
 full_check enabled
+grep -q '^\*/2 ' "$e2e/wg/cron" || fail "--check must move the old ten minute schedule to two minutes"
 grep -q '^Endpoint = 188.114.96.10:2408' "$e2e/wg/proxy.conf" || fail "--check must keep the repaired endpoint after it exits"
 [[ -e "$e2e/handshake-up" ]] || fail "the transient final check failure was not exercised"
 if grep -q 'system WARP' "$e2e/out.log"; then fail "a clean host must not be warned about system WARP"; fi
@@ -430,6 +569,12 @@ IPV6_ANSWERS=no; run_ok run_full_check
 expect_true "IPv6 that stops answering later keeps names on IPv4" pinned
 if grep -q 'перескан' "$e2e/out.log"; then fail "losing IPv6 must not start an endpoint scan"; fi
 [[ "$(grep -c '^\[Resolve\]' "$e2e/wg/proxy.conf")" == "1" ]] || fail "one Resolve section at a time"
+# A failed retry waits another hour: each probe of a dead IPv6 is long and holds the check lock.
+restarts_before="$(restarts)"
+touch -d '2 hours ago' "$e2e/wg/proxy.conf"
+run_ok run_full_check
+[[ -n "$(find "$e2e/wg/proxy.conf" -mmin -60)" ]] || fail "a failed IPv6 retry is not repeated for an hour"
+[[ "$(restarts)" == "$restarts_before" ]] || fail "a failed IPv6 retry restarts nothing"
 
 new_host own-resolve no; write_proxy_conf "$merged"
 printf '%s\n' '[Resolve]' 'ResolveStrategy = ipv4' >> "$e2e/wg/proxy.conf"
@@ -461,6 +606,17 @@ expect_true "a repair moves names to IPv4 even when 1.1.1.1 is silent" pinned
 settled="$(restarts)"
 run_ok run_full_check
 [[ "$(restarts)" == "$settled" ]] || fail "the next check must leave the repaired proxy alone"
+
+# A tunnel that goes silent for a moment and comes back is neither restarted nor moved to IPv4: not
+# during the IPv6 probe, not before the fall-back to IPv4, and not when the race runs.
+for blip in '2 6' '0 5' '0 9'; do
+  new_host "blip-${blip/ /-}" yes; write_proxy_conf "$merged"
+  SILENT_AFTER="${blip% *}"; SILENT_LIVE="${blip#* }"
+  run_ok run_full_check
+  SILENT_AFTER=""; SILENT_LIVE=""
+  [[ "$(restarts)" == "0" ]] || fail "a tunnel back by itself must not be restarted (silent: $blip)"
+  expect_false "a tunnel back by itself keeps IPv6 (silent: $blip)" pinned
+done
 
 run_full_install() (
   # shellcheck source=../warp-wireproxy-native.sh
