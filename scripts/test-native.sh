@@ -164,6 +164,45 @@ apply_best_line "$best_line"
   [[ "$PROD_RESTARTS" == "1" ]] || fail "a current endpoint that stays silent is restarted"
 )
 
+# A live tunnel that came back while another endpoint won the race stays, but only after a one-off outage.
+(
+  CHECK_ONLY=1; service_switched_off() { return 1; }
+  WG_DIR="$tmp_dir/kept-wg"; mkdir -p "$WG_DIR"
+  get_current_endpoint() { printf '%s' '162.159.192.1:2408'; }
+  quick_warp_check() { echo "$QUICK_CHECK_RETRIES" > "$WG_DIR/attempts"; return "$LIVE_RC"; }
+  APPLIED=0; set_endpoint() { APPLIED=$((APPLIED + 1)); }
+  PROD_RESTARTS=0
+  winner=$'162.159.192.3:2408\tOK\t0.100000\t1.1.1.1\tHEL\tDE\ton\t0\t1\tMATCH\tnative'
+  RESULT_FILE="$tmp_dir/kept-results.tsv"
+  silent=$'162.159.192.1:2408\tFAIL\tcurl_rc=28\t-\t-\t-\t-\t100\t0\t-\tnative'
+  lossy=$'162.159.192.1:2408\tOK\t0.100000\t1.1.1.1\tHEL\tDE\ton\t20\t1\tMATCH\tnative'
+  printf '%s\n' "$silent" "$winner" > "$RESULT_FILE"
+  repair() { LIVE_TUNNEL_KEPT=0; apply_best_line "$winner" >/dev/null 2>&1 || fail "$1"; }
+  LIVE_RC=0; repair "keeping a recovered tunnel"
+  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "0:0:1" ]] || fail "a recovered tunnel is neither moved nor restarted"
+  [[ "$(cat "$WG_DIR/attempts")" == "1" ]] || fail "a recovered tunnel answers at once, a dead one must not be waited for twice"
+  repair "replacing an endpoint that failed again"
+  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "1:1:0" ]] || fail "the same endpoint failing again is replaced"
+  touch -d '5 hours ago' "$WG_DIR/warp-endpoint.kept"
+  repair "replacing an endpoint that failed again hours later"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "2:0" ]] || fail "a second failure within 6 hours replaces the endpoint"
+  touch -d '7 hours ago' "$WG_DIR/warp-endpoint.kept"
+  repair "keeping after 6 hours"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "2:1" ]] || fail "after 6 hours the endpoint is kept again"
+  printf '%s\n' 10.0.0.1:2408 > "$WG_DIR/warp-endpoint.kept"
+  repair "keeping another endpoint"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "2:1" ]] || fail "the mark of another endpoint does not count"
+  rm -f "$WG_DIR/warp-endpoint.kept"; printf '%s\n' "$lossy" "$winner" > "$RESULT_FILE"
+  repair "replacing a lossy endpoint"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "3:0" ]] || fail "an endpoint that answered worse than the winner is replaced"
+  printf '%s\n' $'162.159.192.1:2408\tUNSTABLE\t0.100000\t1.1.1.1\tHEL\tDE\ton\t40\t0\t-\tnative' "$winner" > "$RESULT_FILE"
+  repair "replacing an unstable endpoint"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "4:0" ]] || fail "an endpoint the race found unstable is replaced"
+  printf '%s\n' "$silent" "$winner" > "$RESULT_FILE"; LIVE_RC=1; repair "replacing a silent tunnel"
+  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "5:5:0" ]] || fail "a tunnel still silent is replaced"
+  [[ ! -e "$WG_DIR/warp-endpoint.kept" ]] || fail "no mark for a tunnel that was replaced"
+)
+
 # The first candidates are raced together, so they include random ones next to the cached and known.
 (
   USE_CUSTOM_ENDPOINTS=0; SCAN_COUNT=25; RACE_RANDOM=6
@@ -465,6 +504,15 @@ fake_host() {
     fi
     if [[ "${IPV4_ANSWERS:-yes}" == "no" && "$url" == "$TEST4_URL" ]]; then return 28; fi
     if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
+    # A live tunnel silent for its first LIVE_SILENT requests and answering after them, on any endpoint.
+    if [[ "$conf" == "$PROXY_CONF" && -n "${LIVE_SILENT:-}" ]]; then
+      local asked
+      asked=$(($(cat "$e2e/asked" 2>/dev/null || echo 0) + 1))
+      echo "$asked" > "$e2e/asked"
+      ((asked > LIVE_SILENT)) || return 28
+      printf 'ip=1.1.1.1\ncolo=HEL\nloc=FI\nwarp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'
+      return 0
+    fi
     grep -q '188.114.96.10:2408' "$conf" || return 28
     # An interruption: after SILENT_AFTER requests the live proxy answers none of the next SILENT_LIVE.
     if [[ "$conf" == "$PROXY_CONF" && -n "${SILENT_LIVE:-}" ]]; then
@@ -560,8 +608,8 @@ run_ok run_full_check
 [[ "$(restarts)" == "2" ]] || fail "a missing IPv6 must not restart wireproxy at every check"
 if grep -q 'перескан' "$e2e/out.log"; then fail "names kept on IPv4 must not look like a dead tunnel"; fi
 IPV6_ANSWERS=yes; run_ok run_full_check
-expect_true "IPv6 is not tried again within an hour of a change" pinned
-touch -d '2 hours ago' "$e2e/wg/proxy.conf"
+expect_true "IPv6 is not tried again within an hour of a failed probe" pinned
+touch -d '2 hours ago' "$e2e/wg/warp-ipv6.failed"
 run_ok run_full_check
 expect_false "IPv6 that answers again is used again" pinned
 [[ "$(restarts)" == "3" ]] || fail "turning IPv6 back on takes one restart"
@@ -571,10 +619,20 @@ if grep -q 'перескан' "$e2e/out.log"; then fail "losing IPv6 must not st
 [[ "$(grep -c '^\[Resolve\]' "$e2e/wg/proxy.conf")" == "1" ]] || fail "one Resolve section at a time"
 # A failed retry waits another hour: each probe of a dead IPv6 is long and holds the check lock.
 restarts_before="$(restarts)"
-touch -d '2 hours ago' "$e2e/wg/proxy.conf"
+touch -d '2 hours ago' "$e2e/wg/warp-ipv6.failed"
 run_ok run_full_check
-[[ -n "$(find "$e2e/wg/proxy.conf" -mmin -60)" ]] || fail "a failed IPv6 retry is not repeated for an hour"
+[[ -n "$(find "$e2e/wg/warp-ipv6.failed" -mmin -60)" ]] || fail "a failed IPv6 retry is not repeated for an hour"
 [[ "$(restarts)" == "$restarts_before" ]] || fail "a failed IPv6 retry restarts nothing"
+# An endpoint switch rewrites the config, which must not put the retry off. A config pinned by an
+# older version has no mark and is retried at once.
+IPV6_ANSWERS=yes
+touch -d '2 hours ago' "$e2e/wg/warp-ipv6.failed"; touch "$e2e/wg/proxy.conf"
+run_ok run_full_check
+expect_false "a config changed just now does not delay the retry of an old failure" pinned
+IPV6_ANSWERS=no; run_ok run_full_check
+expect_true "IPv6 failing once more keeps names on IPv4" pinned
+rm -f "$e2e/wg/warp-ipv6.failed"; IPV6_ANSWERS=yes; run_ok run_full_check
+expect_false "a pin without a mark is retried at once" pinned
 
 new_host own-resolve no; write_proxy_conf "$merged"
 printf '%s\n' '[Resolve]' 'ResolveStrategy = ipv4' >> "$e2e/wg/proxy.conf"
@@ -617,6 +675,29 @@ for blip in '2 6' '0 5' '0 9'; do
   [[ "$(restarts)" == "0" ]] || fail "a tunnel back by itself must not be restarted (silent: $blip)"
   expect_false "a tunnel back by itself keeps IPv6 (silent: $blip)" pinned
 done
+
+# Down for the check but back before the race is over, with another endpoint winning it: the tunnel
+# stays where it is. The next failure of that endpoint moves it.
+recovered_check() (
+  # shellcheck source=../warp-wireproxy-native.sh
+  source "$ROOT_DIR/warp-wireproxy-native.sh"
+  fake_host
+  main --check --endpoints '162.159.192.1:1111,188.114.96.10:2408'
+)
+new_host recovered yes
+printf '%s\n' '[Peer]' 'Endpoint = 162.159.192.1:1111' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
+: > "$e2e/wg/unit"
+# The quick check asks twice and the IPv4 probe three times before the race starts.
+LIVE_SILENT=5
+run_ok recovered_check
+grep -q '^Endpoint = 162.159.192.1:1111' "$e2e/wg/proxy.conf" || fail "a tunnel back by itself keeps its endpoint"
+[[ "$(restarts)" == "0" ]] || fail "a tunnel back by itself is not restarted"
+grep -q 'Endpoint оставлен прежним: 162.159.192.1:1111' "$e2e/out.log" || fail "the report names the endpoint that stayed"
+rm -f "$e2e/asked"
+run_ok recovered_check
+grep -q '^Endpoint = 188.114.96.10:2408' "$e2e/wg/proxy.conf" || fail "an endpoint that fails again soon is replaced"
+[[ "$(restarts)" == "1" ]] || fail "replacing it takes one restart"
+LIVE_SILENT=""
 
 run_full_install() (
   # shellcheck source=../warp-wireproxy-native.sh

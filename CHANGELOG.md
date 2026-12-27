@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.3.14 — a recovered tunnel is left alone (warpwp 1.3.14, native 1.2.11)
+
+- A repair no longer moves a tunnel that came back by itself while the
+  candidates were being probed: the endpoint stays and `wireproxy` is not
+  restarted. Only after a one-off outage: an endpoint that answered in the race
+  but worse than the winner is replaced, and so is one that fails again within
+  6 hours, so a flapping one does not stay forever.
+- The hour before IPv6 is tried again is counted from the failed probe, not
+  from the last change of `proxy.conf`: every endpoint switch used to start the
+  hour over, keeping names on IPv4 for much longer.
+- Removal also deletes the two new state files in `/etc/wireguard`.
+
 ## v1.3.13 — faster endpoint repair, raced in parallel (warpwp 1.3.13, native 1.2.10)
 
 - The scheduled check runs every 2 minutes instead of every 10. The next
