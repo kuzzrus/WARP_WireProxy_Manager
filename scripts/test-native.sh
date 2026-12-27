@@ -164,28 +164,39 @@ apply_best_line "$best_line"
   [[ "$PROD_RESTARTS" == "1" ]] || fail "a current endpoint that stays silent is restarted"
 )
 
-# A live tunnel that came back while another endpoint won the race stays, once in 15 minutes per endpoint.
+# A live tunnel that came back while another endpoint won the race stays, but only after a one-off outage.
 (
   CHECK_ONLY=1; service_switched_off() { return 1; }
   WG_DIR="$tmp_dir/kept-wg"; mkdir -p "$WG_DIR"
   get_current_endpoint() { printf '%s' '162.159.192.1:2408'; }
-  quick_warp_check() { return "$LIVE_RC"; }
+  quick_warp_check() { echo "$QUICK_CHECK_RETRIES" > "$WG_DIR/attempts"; return "$LIVE_RC"; }
   APPLIED=0; set_endpoint() { APPLIED=$((APPLIED + 1)); }
   PROD_RESTARTS=0
   winner=$'162.159.192.3:2408\tOK\t0.100000\t1.1.1.1\tHEL\tDE\ton\t0\t1\tMATCH\tnative'
+  RESULT_FILE="$tmp_dir/kept-results.tsv"
+  silent=$'162.159.192.1:2408\tFAIL\tcurl_rc=28\t-\t-\t-\t-\t100\t0\t-\tnative'
+  lossy=$'162.159.192.1:2408\tOK\t0.100000\t1.1.1.1\tHEL\tDE\ton\t20\t1\tMATCH\tnative'
+  printf '%s\n' "$silent" "$winner" > "$RESULT_FILE"
   repair() { LIVE_TUNNEL_KEPT=0; apply_best_line "$winner" >/dev/null 2>&1 || fail "$1"; }
   LIVE_RC=0; repair "keeping a recovered tunnel"
   [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "0:0:1" ]] || fail "a recovered tunnel is neither moved nor restarted"
+  [[ "$(cat "$WG_DIR/attempts")" == "1" ]] || fail "a recovered tunnel answers at once, a dead one must not be waited for twice"
   repair "replacing an endpoint that failed again"
-  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "1:1:0" ]] || fail "the same endpoint failing again soon is replaced"
-  touch -d '20 minutes ago' "$WG_DIR/warp-endpoint.kept"
-  repair "keeping after the quarter hour"
-  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "1:1" ]] || fail "a quarter of an hour later the endpoint is kept again"
+  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "1:1:0" ]] || fail "the same endpoint failing again is replaced"
+  touch -d '5 hours ago' "$WG_DIR/warp-endpoint.kept"
+  repair "replacing an endpoint that failed again hours later"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "2:0" ]] || fail "a second failure within 6 hours replaces the endpoint"
+  touch -d '7 hours ago' "$WG_DIR/warp-endpoint.kept"
+  repair "keeping after 6 hours"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "2:1" ]] || fail "after 6 hours the endpoint is kept again"
   printf '%s\n' 10.0.0.1:2408 > "$WG_DIR/warp-endpoint.kept"
   repair "keeping another endpoint"
-  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "1:1" ]] || fail "the mark of another endpoint does not count"
-  rm -f "$WG_DIR/warp-endpoint.kept"; LIVE_RC=1; repair "replacing a silent tunnel"
-  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "2:2:0" ]] || fail "a tunnel still silent is replaced"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "2:1" ]] || fail "the mark of another endpoint does not count"
+  rm -f "$WG_DIR/warp-endpoint.kept"; printf '%s\n' "$lossy" "$winner" > "$RESULT_FILE"
+  repair "replacing a lossy endpoint"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "3:0" ]] || fail "an endpoint that answered worse than the winner is replaced"
+  printf '%s\n' "$silent" "$winner" > "$RESULT_FILE"; LIVE_RC=1; repair "replacing a silent tunnel"
+  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "4:4:0" ]] || fail "a tunnel still silent is replaced"
   [[ ! -e "$WG_DIR/warp-endpoint.kept" ]] || fail "no mark for a tunnel that was replaced"
 )
 
@@ -663,7 +674,7 @@ for blip in '2 6' '0 5' '0 9'; do
 done
 
 # Down for the check but back before the race is over, with another endpoint winning it: the tunnel
-# stays where it is. The next failure within 15 minutes moves it.
+# stays where it is. The next failure of that endpoint moves it.
 recovered_check() (
   # shellcheck source=../warp-wireproxy-native.sh
   source "$ROOT_DIR/warp-wireproxy-native.sh"

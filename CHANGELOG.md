@@ -4,8 +4,9 @@
 
 - A repair no longer moves a tunnel that came back by itself while the
   candidates were being probed: the endpoint stays and `wireproxy` is not
-  restarted. Once per endpoint in 15 minutes — an endpoint that fails again
-  within that time is replaced, so a flapping one does not stay forever.
+  restarted. Only after a one-off outage: an endpoint that answered in the race
+  but worse than the winner is replaced, and so is one that fails again within
+  6 hours, so a flapping one does not stay forever.
 - The hour before IPv6 is tried again is counted from the failed probe, not
   from the last change of `proxy.conf`: every endpoint switch used to start the
   hour over, keeping names on IPv4 for much longer.
