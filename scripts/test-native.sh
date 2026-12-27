@@ -195,8 +195,11 @@ apply_best_line "$best_line"
   rm -f "$WG_DIR/warp-endpoint.kept"; printf '%s\n' "$lossy" "$winner" > "$RESULT_FILE"
   repair "replacing a lossy endpoint"
   [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "3:0" ]] || fail "an endpoint that answered worse than the winner is replaced"
+  printf '%s\n' $'162.159.192.1:2408\tUNSTABLE\t0.100000\t1.1.1.1\tHEL\tDE\ton\t40\t0\t-\tnative' "$winner" > "$RESULT_FILE"
+  repair "replacing an unstable endpoint"
+  [[ "$PROD_RESTARTS:$LIVE_TUNNEL_KEPT" == "4:0" ]] || fail "an endpoint the race found unstable is replaced"
   printf '%s\n' "$silent" "$winner" > "$RESULT_FILE"; LIVE_RC=1; repair "replacing a silent tunnel"
-  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "4:4:0" ]] || fail "a tunnel still silent is replaced"
+  [[ "$PROD_RESTARTS:$APPLIED:$LIVE_TUNNEL_KEPT" == "5:5:0" ]] || fail "a tunnel still silent is replaced"
   [[ ! -e "$WG_DIR/warp-endpoint.kept" ]] || fail "no mark for a tunnel that was replaced"
 )
 
