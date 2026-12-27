@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.15 — a lossy tunnel is restarted (warpwp 1.3.15, native 1.2.12)
+
+- A tunnel can answer `warp=on` and still lose a good share of requests, which
+  the check did not see. After a successful check it now sends up to 10
+  requests with a 5 second limit; when 3 of them fail, `wireproxy` is
+  restarted, which gives the tunnel a new source port. The endpoint stays. At
+  most once an hour.
+
 ## v1.3.14 — a recovered tunnel is left alone (warpwp 1.3.14, native 1.2.11)
 
 - A repair no longer moves a tunnel that came back by itself while the
