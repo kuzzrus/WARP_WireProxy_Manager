@@ -203,6 +203,51 @@ apply_best_line "$best_line"
   [[ ! -e "$WG_DIR/warp-endpoint.kept" ]] || fail "no mark for a tunnel that was replaced"
 )
 
+# A tunnel that answers but loses requests on two checks in a row is restarted.
+(
+  WG_DIR="$tmp_dir/loss-wg"; mkdir -p "$WG_DIR"
+  CHECK_ONLY=1; STOPPED=0; EP=162.159.192.1:2408
+  service_switched_off() { [[ "$STOPPED" == "1" ]]; }
+  get_current_endpoint() { printf '%s' "$EP"; }
+  curl() { ASKED=$((ASKED + 1)); [[ " $LOSE " != *" $ASKED "* ]]; }
+  PROD_RESTARTS=0; STOP_ON_RESTART=0
+  restart_wireproxy() { PROD_RESTARTS=$((PROD_RESTARTS + 1)); STOPPED="$STOP_ON_RESTART"; }
+  # $1: which of the requests of this check are lost; $2: restarts so far; $3: what that shows.
+  check() {
+    LOSE="$1"; ASKED=0
+    restart_if_lossy >/dev/null 2>&1 || fail "$3"
+    [[ "$PROD_RESTARTS" == "$2" ]] || fail "$3"
+  }
+  later() { touch -d "$1 ago" "$WG_DIR/warp-loss.restarted"; }
+  lossy="1 2 3"
+  check "2 9" 0 "two lost requests out of ten are no loss"
+  [[ "$ASKED" == "10" ]] || fail "a clean check sends all its requests"
+  check "$lossy" 0 "one lossy check does not restart"
+  [[ "$ASKED" == "3" ]] || fail "three lost requests end the probing"
+  check "" 0 "a clean check"
+  check "$lossy" 0 "a clean check between two lossy ones starts over"
+  check "$lossy" 1 "two lossy checks in a row restart"
+  [[ "$(cat "$WG_DIR/warp-loss.restarted")" == "60" ]] || fail "a restart that helped waits an hour"
+  check "$lossy" 1 "no second restart within the hour"
+  check "$lossy" 1 "however often the loss is seen"
+  later '2 hours'
+  check "$lossy" 1 "after the hour the loss has to be seen twice again"
+  check "1 2 3 4 5 6" 2 "and then restarts again"
+  [[ "$(cat "$WG_DIR/warp-loss.restarted")" == "360" ]] || fail "loss right after a restart means it did not help"
+  later '2 hours'; check "$lossy" 2 "no restart two hours after one that did not help"; check "$lossy" 2 "still none"
+  later '7 hours'; check "$lossy" 2 "seen once"
+  STOP_ON_RESTART=1; check "1 2 3 4 5 6" 3 "six hours later it tries again"
+  [[ "$(cat "$WG_DIR/warp-loss.restarted")" == "60" ]] || fail "a stop after the restart is not a restart that did not help"
+  STOPPED=0; STOP_ON_RESTART=0
+  later '7 hours'; check "$lossy" 3 "seen once on this endpoint"
+  EP=162.159.192.3:2408; check "$lossy" 3 "another endpoint has to be seen lossy twice itself"
+  touch -d '2 hours ago' "$WG_DIR/warp-loss.seen"; check "$lossy" 3 "a loss seen hours ago does not count"
+  STOPPED=1; rm -f "$WG_DIR/warp-loss.seen"; check "$lossy" 3 "a service stopped during the probes"
+  [[ ! -e "$WG_DIR/warp-loss.seen" ]] || fail "a stopped service leaves no trace of loss"
+  STOPPED=0; rm -f "$WG_DIR/warp-loss.restarted"; mkdir "$WG_DIR/warp-loss.restarted"; later '7 hours'
+  check "$lossy" 3 "seen once"; check "$lossy" 3 "no restart that could not be recorded"
+)
+
 # The first candidates are raced together, so they include random ones next to the cached and known.
 (
   USE_CUSTOM_ENDPOINTS=0; SCAN_COUNT=25; RACE_RANDOM=6
@@ -504,6 +549,15 @@ fake_host() {
     fi
     if [[ "${IPV4_ANSWERS:-yes}" == "no" && "$url" == "$TEST4_URL" ]]; then return 28; fi
     if [[ "$STOP_AT" == "scan" && "$conf" == "$SCAN_PROXY_CONF" ]]; then : > "$e2e/stopped"; fi
+    # A working live tunnel that loses every LOSE_EVERY-th request.
+    if [[ "$conf" == "$PROXY_CONF" && -n "${LOSE_EVERY:-}" ]]; then
+      local sent
+      sent=$(($(cat "$e2e/sent" 2>/dev/null || echo 0) + 1))
+      echo "$sent" > "$e2e/sent"
+      ((sent % LOSE_EVERY)) || return 28
+      printf 'ip=1.1.1.1\ncolo=HEL\nloc=FI\nwarp=on\n__TIME_TOTAL__=0.100000\n__HTTP_CODE__=200\n'
+      return 0
+    fi
     # A live tunnel silent for its first LIVE_SILENT requests and answering after them, on any endpoint.
     if [[ "$conf" == "$PROXY_CONF" && -n "${LIVE_SILENT:-}" ]]; then
       local asked
@@ -698,6 +752,26 @@ run_ok recovered_check
 grep -q '^Endpoint = 188.114.96.10:2408' "$e2e/wg/proxy.conf" || fail "an endpoint that fails again soon is replaced"
 [[ "$(restarts)" == "1" ]] || fail "replacing it takes one restart"
 LIVE_SILENT=""
+
+# A tunnel that works and loses requests: one in three restarts it on the second check, one in six never.
+new_host lossy-little yes; write_proxy_conf
+LOSE_EVERY=6
+run_ok run_full_check
+run_ok run_full_check
+[[ "$(restarts)" == "0" ]] || fail "two lost probes leave the tunnel alone"
+new_host lossy yes; write_proxy_conf
+LOSE_EVERY=3
+run_ok run_full_check
+[[ "$(restarts)" == "0" ]] || fail "one lossy check does not restart"
+run_ok run_full_check
+[[ "$(restarts)" == "1" ]] || fail "a tunnel lossy twice in a row is restarted"
+grep -q '^Endpoint = 188.114.96.10:2408' "$e2e/wg/proxy.conf" || fail "a restart for loss keeps the endpoint"
+grep -q 'Перезапуск не помог' "$e2e/out.log" || fail "the log says the loss survived the restart"
+touch -d '2 hours ago' "$e2e/wg/warp-loss.restarted"
+run_ok run_full_check
+run_ok run_full_check
+[[ "$(restarts)" == "1" ]] || fail "a restart that did not help is not repeated within six hours"
+LOSE_EVERY=""
 
 run_full_install() (
   # shellcheck source=../warp-wireproxy-native.sh
