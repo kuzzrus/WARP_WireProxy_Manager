@@ -19,9 +19,13 @@ NATIVE_BIN="/usr/local/bin/warp-wireproxy-native.sh"
 WG_DIR="${WG_DIR:-/etc/wireguard}"
 CRON_FILE="/etc/cron.d/warp-wireproxy-check"
 LOG_FILE="/var/log/warp-check.log"
-LOCK_FILE="/var/lock/warpwp-check.lock"
-NATIVE_LOCK_FILE="/var/lock/warpwp-native.lock"
-ADMIN_LOCK_FILE="/var/lock/warpwp-admin.lock"
+# Блокировки лежат в своём каталоге root. В /var/lock (на Debian и Ubuntu это /run/lock с правами 1777)
+# файл мог заранее создать любой пользователь, и root его уже не открывал.
+LOCK_DIR="/var/lib/warpwp"
+LOCK_FILE="$LOCK_DIR/check.lock"
+NATIVE_LOCK_FILE="$LOCK_DIR/native.lock"
+ADMIN_LOCK_FILE="$LOCK_DIR/admin.lock"
+LEGACY_LOCK_FILES=(/var/lock/warpwp-check.lock /var/lock/warpwp-native.lock /var/lock/warpwp-admin.lock)
 TIMER_SERVICE_FILE="/etc/systemd/system/warp-wireproxy-check.service"
 TIMER_FILE="/etc/systemd/system/warp-wireproxy-check.timer"
 TIMER_LOG_FILE="/var/log/warp-timer-check.log"
@@ -65,15 +69,26 @@ ensure_flock() {
   elif command -v yum >/dev/null 2>&1; then yum install -y util-linux || true
   elif command -v apk >/dev/null 2>&1; then apk add --no-cache util-linux || true; fi
 }
+# Права существующего каталога не меняются: путь блокировки может вести в общий каталог.
+ensure_lock_dir() {
+  local dir="$1"
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    mkdir -p -- "$dir" || return 1
+    chmod 0700 -- "$dir" || return 1
+  fi
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || { err "Каталог блокировок $dir — не каталог, ссылка или принадлежит другому пользователю."; return 1; }
+}
 acquire_admin_lock() {
   need_root
   ensure_flock
+  # До проверки унаследованного дескриптора: менеджер, запущенный прежней версией при обновлении,
+  # получает её блокировку, а каталога для новых ещё нет.
+  ensure_lock_dir "$(dirname "$ADMIN_LOCK_FILE")" || return 1
   if [[ -n "${WARPWP_ADMIN_LOCK_FD:-}" && -e "/proc/self/fd/${WARPWP_ADMIN_LOCK_FD}" ]]; then
     ADMIN_LOCK_FD="$WARPWP_ADMIN_LOCK_FD"
     return 0
   fi
   command -v flock >/dev/null 2>&1 || { err "flock is required for safe administration."; return 1; }
-  mkdir -p "$(dirname "$ADMIN_LOCK_FILE")"
   exec {ADMIN_LOCK_FD}>"$ADMIN_LOCK_FILE"
   if ! flock -n "$ADMIN_LOCK_FD"; then
     err "Another install, update, or removal operation is already running."
@@ -166,7 +181,7 @@ current_endpoint() { grep -i '^Endpoint' "$WG_DIR/proxy.conf" 2>/dev/null | head
 current_endpoint_port() { local ep; ep="$(current_endpoint)"; [[ -n "$ep" && "$ep" == *:* ]] && echo "${ep##*:}" || echo "1843/2408/1010"; }
 native_version() { [[ -x "$NATIVE_BIN" ]] && "$NATIVE_BIN" --version 2>/dev/null | awk '{print $2}' || true; }
 cron_installed_bool() { [[ -f "$CRON_FILE" ]] && echo 1 || echo 0; }
-cron_flock_bool() { grep -q "flock -n $LOCK_FILE" "$CRON_FILE" 2>/dev/null && echo 1 || echo 0; }
+cron_flock_bool() { grep -Eq 'flock -n (-o )?[^ ]+ ' "$CRON_FILE" 2>/dev/null && echo 1 || echo 0; }
 cron_schedule_from_file() { local file="$1"; awk 'NF && $0 !~ /^[[:space:]]*#/ && $0 !~ /^[[:space:]]*[[:alpha:]_][[:alnum:]_]*=/ {print $1 " " $2 " " $3 " " $4 " " $5; exit}' "$file" 2>/dev/null || true; }
 cron_schedule() { cron_schedule_from_file "$CRON_FILE"; }
 cron_daemon_name() {
@@ -284,7 +299,10 @@ install_cron_check() {
   if [[ ! -x "$NATIVE_BIN" ]]; then warn "Локальный native-скрипт не найден. Сначала обновляю скрипты."; update_local_scripts || return 1; fi
   ensure_cron_daemon || return 1
   cron_svc="$(cron_daemon_name)" || return 1
-  if command -v flock >/dev/null 2>&1; then check_cmd="flock -n $LOCK_FILE $NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; else warn "flock недоступен. Cron будет без lock-защиты."; check_cmd="$NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; fi
+  ensure_lock_dir "$(dirname "$LOCK_FILE")" || return 1
+  # -o: проверка и её потомки не наследуют дескриптор блокировки. Иначе процесс, переживший
+  # проверку, держал бы блокировку дальше, и следующие запуски молча не начинались.
+  if command -v flock >/dev/null 2>&1; then check_cmd="flock -n -o $LOCK_FILE $NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; else warn "flock недоступен. Cron будет без lock-защиты."; check_cmd="$NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; fi
   mkdir -p "$(dirname "$CRON_FILE")"
   cron_tmp="$(mktemp "${CRON_FILE}.tmp.XXXXXX")"
   cron_backup="$(mktemp "${CRON_FILE}.bak.XXXXXX")"
@@ -316,7 +334,8 @@ install_timer_check() {
   if [[ ! -x "$NATIVE_BIN" ]]; then warn "Локальный native-скрипт не найден. Сначала обновляю скрипты."; update_local_scripts || return 1; fi
   local minutes exec_cmd service_tmp timer_tmp env_tmp service_backup timer_backup env_backup had_service=0 had_timer=0 had_env=0
   minutes="$(ask_timer_minutes "${1:-}")"
-  if command -v flock >/dev/null 2>&1; then exec_cmd="/usr/bin/flock -n $LOCK_FILE $NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; else warn "flock недоступен. Timer будет без lock-защиты."; exec_cmd="$NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; fi
+  ensure_lock_dir "$(dirname "$LOCK_FILE")" || return 1
+  if command -v flock >/dev/null 2>&1; then exec_cmd="/usr/bin/flock -n -o $LOCK_FILE $NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; else warn "flock недоступен. Timer будет без lock-защиты."; exec_cmd="$NATIVE_BIN --check --scan-count $DEFAULT_SCAN_COUNT --enough-good 1"; fi
   mkdir -p "$(dirname "$TIMER_SERVICE_FILE")" "$(dirname "$TIMER_ENV_FILE")"
   service_tmp="$(mktemp "${TIMER_SERVICE_FILE}.tmp.XXXXXX")"
   timer_tmp="$(mktemp "${TIMER_FILE}.tmp.XXXXXX")"
@@ -540,6 +559,7 @@ run_scan() {
   if [[ ! -x "$NATIVE_BIN" ]]; then update_local_scripts || return 1; fi
   ensure_flock
   if command -v flock >/dev/null 2>&1; then
+    ensure_lock_dir "$(dirname "$LOCK_FILE")" || return 1
     exec {scan_lock_fd}>"$LOCK_FILE"
     if ! flock -n -E 75 "$scan_lock_fd"; then
       # Плановая проверка идёт каждые 2 минуты и при сбое занимает до минуты: ждём, а не отказываем.
@@ -579,6 +599,7 @@ acquire_check_lock() {
   local rc
   ensure_flock
   command -v flock >/dev/null 2>&1 || { err "flock required for safe removal."; return 1; }
+  ensure_lock_dir "$(dirname "$LOCK_FILE")" || return 1
   exec {CHECK_LOCK_FD}>"$LOCK_FILE"
   if flock -w 120 -E 75 "$CHECK_LOCK_FD"; then :; else
     rc=$?; err "Проверка WARP ещё выполняется. Удаление отменено; повтори через несколько минут."; return "$rc"
@@ -587,6 +608,7 @@ acquire_check_lock() {
 
 acquire_native_lock() {
   local rc
+  ensure_lock_dir "$(dirname "$NATIVE_LOCK_FILE")" || return 1
   exec {NATIVE_LOCK_FD}>"$NATIVE_LOCK_FILE"
   if flock -w 15 -E 75 "$NATIVE_LOCK_FD"; then :; else
     rc=$?; flock -u "$CHECK_LOCK_FD" || true; exec {CHECK_LOCK_FD}>&-; err "Native-скрипт ещё выполняется. Удаление отменено; повтори позже."; return "$rc"
@@ -596,6 +618,12 @@ acquire_native_lock() {
 release_maintenance_locks() {
   [[ -n "${NATIVE_LOCK_FD:-}" ]] && flock -u "$NATIVE_LOCK_FD" 2>/dev/null || true
   [[ -n "${CHECK_LOCK_FD:-}" ]] && flock -u "$CHECK_LOCK_FD" 2>/dev/null || true
+}
+
+# Зовётся последним шагом удаления: до него блокировки держит само удаление.
+remove_lock_files() {
+  rm -f -- "$LOCK_FILE" "$NATIVE_LOCK_FILE" "$ADMIN_LOCK_FILE" "${LEGACY_LOCK_FILES[@]}" 2>/dev/null || true
+  rmdir -- "$LOCK_DIR" 2>/dev/null || true
 }
 
 package_owner() {
@@ -638,6 +666,7 @@ remove_safe() {
   systemctl daemon-reload
   systemctl reset-failed
   release_maintenance_locks
+  remove_lock_files
   ok "Удаление завершено. Команда warpwp оставлена."
 }
 
@@ -675,6 +704,7 @@ purge_all() {
   systemctl daemon-reload
   systemctl reset-failed
   release_maintenance_locks
+  remove_lock_files
   ok "PURGE завершён. Команда warpwp оставлена."
 }
 

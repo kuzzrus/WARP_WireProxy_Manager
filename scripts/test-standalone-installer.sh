@@ -71,4 +71,16 @@ lock_rc=$?
 set -e
 [[ "$lock_rc" -eq 75 ]] || fail "busy administrative lock must return 75, got $lock_rc"
 
+# The lock directory is created on demand and private; a symlink in its place is refused.
+ADMIN_LOCK_FILE="$tmp_dir/locks/warpwp-admin.lock"
+flock() { return 0; }
+( acquire_admin_lock >/dev/null 2>&1 ) || fail "a missing lock directory must be created"
+[[ -d "$tmp_dir/locks" ]] || fail "lock directory was not created"
+if [[ "$OSTYPE" == linux* ]]; then
+  [[ "$(stat -c %a "$tmp_dir/locks")" == "700" ]] || fail "a new lock directory must be private"
+  ln -s "$tmp_dir/locks" "$tmp_dir/locks-link"
+  ADMIN_LOCK_FILE="$tmp_dir/locks-link/warpwp-admin.lock"
+  if ( acquire_admin_lock >/dev/null 2>&1 ); then fail "a symlinked lock directory must be refused"; fi
+fi
+
 printf '[OK] standalone installer tests passed\n'
