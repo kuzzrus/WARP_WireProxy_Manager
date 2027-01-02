@@ -54,8 +54,8 @@ https://github.com/kuzzrus/WARP_WireProxy_Manager
 Текущая версия:
 
 ```text
-warpwp v1.3.15
-warp-wireproxy-native.sh v1.2.12
+warpwp v1.3.16
+warp-wireproxy-native.sh v1.2.13
 ```
 
 ---
@@ -67,7 +67,7 @@ warp-wireproxy-native.sh v1.2.12
 ```bash
 sudo bash <<'INSTALL_WARPWP'
 set -Eeuo pipefail
-TAG=v1.3.15
+TAG=v1.3.16
 BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$TAG"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
@@ -142,7 +142,8 @@ warpwp --fix-routing
 И `--remove`, и `--purge` удаляют из `/etc/wireguard` только файлы этого проекта
 (`warp.conf`, `warp.wireproxy.conf`, `proxy.conf`, `warp-account.json`,
 `warp-private.key`, кэши endpoint'ов). Посторонние конфиги вроде `wg0.conf`
-остаются на месте, сам каталог удаляется только если стал пустым.
+остаются на месте, сам каталог удаляется только если стал пустым. Вместе с ними
+удаляется каталог блокировок `/var/lib/warpwp`.
 
 ---
 
@@ -472,8 +473,10 @@ warpwp --update
 Чтобы установить строго определённую версию:
 
 ```bash
-warpwp --update v1.3.15
+warpwp --update v1.3.16
 ```
+
+Сам `wireproxy` ставится версии, закреплённой в `warp-wireproxy-native.sh` (сейчас `v1.1.3`): архив релиза сверяется с SHA-256 до распаковки, а бинарь перед установкой пробно запускается. Уже установленный `wireproxy` не заменяется, пока он запускается.
 
 ---
 
