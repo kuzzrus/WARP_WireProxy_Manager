@@ -39,6 +39,29 @@ mkdir -p "$WG_DIR"
 printf '%s\n' '[Socks5]' 'BindAddress = 127.0.0.1:40123' > "$WG_DIR/proxy.conf"
 [[ "$(current_socks_host):$(current_socks_port)" == "127.0.0.1:40123" ]] || fail "custom BindAddress must be read from proxy.conf"
 
+# A cron entry is lock-protected both in the form older versions wrote and in the current one.
+[[ "$(cron_flock_bool)" == "1" ]] || fail "a cron entry with the old lock path must count as locked"
+status_cron_file="$CRON_FILE"
+CRON_FILE="$tmp_dir/cron-flock-forms"
+printf '%s\n' '*/2 * * * * root flock -n -o /var/lib/warpwp/check.lock /usr/local/bin/warp-wireproxy-native.sh --check' > "$CRON_FILE"
+[[ "$(cron_flock_bool)" == "1" ]] || fail "a cron entry with flock -n -o must count as locked"
+printf '%s\n' '*/2 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check' > "$CRON_FILE"
+[[ "$(cron_flock_bool)" == "0" ]] || fail "a cron entry without flock must not count as locked"
+CRON_FILE="$status_cron_file"
+
+# Locks live in a directory of their own: a new one is private, an existing one keeps its mode
+# (the path may point into a shared directory), and a symlink in its place is refused.
+ensure_lock_dir "$tmp_dir/locks/new" || fail "a missing lock directory must be created"
+[[ -d "$tmp_dir/locks/new" ]] || fail "lock directory was not created"
+if [[ "$OSTYPE" == linux* ]]; then
+  [[ "$(stat -c %a "$tmp_dir/locks/new")" == "700" ]] || fail "a new lock directory must be private"
+  mkdir -m 0755 "$tmp_dir/locks/shared"
+  ensure_lock_dir "$tmp_dir/locks/shared" || fail "an existing lock directory of the same user must be accepted"
+  [[ "$(stat -c %a "$tmp_dir/locks/shared")" == "755" ]] || fail "an existing lock directory must keep its mode"
+  ln -s "$tmp_dir/locks/shared" "$tmp_dir/locks/link"
+  if ensure_lock_dir "$tmp_dir/locks/link" 2>/dev/null; then fail "a symlinked lock directory must be refused"; fi
+fi
+
 curl() { printf '%s\n' 'ip=198.51.100.10' 'colo=HEL' 'loc=FI' 'warp=on'; }
 routing_danger_bool() { return 1; }
 status_json_file="$tmp_dir/status.json"
@@ -126,6 +149,35 @@ xray_blocks="$(print_xray)"
 failing_action() { false; printf 'reached\n'; }
 menu_output="$({ menu_action failing_action; printf 'menu alive\n'; } 2>&1)"
 [[ "$menu_output" == *'menu alive'* && "$menu_output" != *'reached'* ]] || fail "menu action error handling"
+
+# A new scheduler entry takes the check lock from the project's own directory and does not pass
+# it on to the check (-o): a process that outlives the check must not keep the lock.
+(
+  CRON_FILE="$tmp_dir/new-cron"
+  LOCK_FILE="$tmp_dir/scheduler-locks/check.lock"
+  NATIVE_BIN="/bin/true"
+  ensure_cron_daemon() { :; }
+  cron_daemon_name() { echo cron; }
+  systemctl() { :; }
+  install_logrotate() { :; }
+  flock() { :; }
+  install_cron_check >/dev/null 2>&1 || fail "cron install mock"
+  grep -Fq " root flock -n -o $LOCK_FILE /bin/true --check --scan-count " "$CRON_FILE" || fail "a new cron entry must use flock -n -o with the project lock directory"
+  [[ -d "$tmp_dir/scheduler-locks" ]] || fail "scheduler install must create the lock directory"
+  install_timer_check 5 >/dev/null 2>&1 || fail "timer install mock"
+  grep -Fq "/usr/bin/flock -n -o $LOCK_FILE /bin/true --check --scan-count " "$TIMER_SERVICE_FILE" || fail "a new timer unit must use flock -n -o with the project lock directory"
+)
+
+# Removal deletes the lock files, the ones older versions kept in /var/lock, and the directory.
+(
+  LOCK_DIR="$tmp_dir/owned-locks"
+  LOCK_FILE="$LOCK_DIR/check.lock"; NATIVE_LOCK_FILE="$LOCK_DIR/native.lock"; ADMIN_LOCK_FILE="$LOCK_DIR/admin.lock"
+  LEGACY_LOCK_FILES=("$tmp_dir/legacy-check.lock")
+  mkdir -p "$LOCK_DIR"
+  : > "$LOCK_FILE"; : > "$NATIVE_LOCK_FILE"; : > "$ADMIN_LOCK_FILE"; : > "${LEGACY_LOCK_FILES[0]}"
+  remove_lock_files
+  [[ ! -e "$LOCK_DIR" && ! -e "${LEGACY_LOCK_FILES[0]}" ]] || fail "removal must delete the lock files and their directory"
+)
 
 timer_installed_bool() { echo 1; }
 cron_installed_bool() { echo 0; }

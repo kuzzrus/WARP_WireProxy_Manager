@@ -5,7 +5,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.2.12"
+VERSION="1.2.14"
 SOCKS_HOST="127.0.0.1"
 SOCKS_PORT="40000"
 SOCKS_HOST_EXPLICIT="0"
@@ -40,6 +40,7 @@ RACE_RANDOM="6"        # случайных кандидатов среди пе
 RACE_JOB_KB="49152"    # запас памяти на один пробный wireproxy
 MEMINFO_FILE="/proc/meminfo"
 CRON_FILE="${WARPWP_CRON_FILE:-/etc/cron.d/warp-wireproxy-check}"
+TIMER_SERVICE_FILE="${WARPWP_TIMER_SERVICE_FILE:-/etc/systemd/system/warp-wireproxy-check.service}"
 CRON_MARKER="# warpwp: расписание задано, --check его больше не меняет"
 PROBE_TIMEOUT="8"     # curl-таймаут при переборе кандидатов
 FINAL_TIMEOUT="15"    # curl-таймаут финальной проверки
@@ -68,23 +69,35 @@ PRIVATE_KEY_FILE="$WG_DIR/warp-private.key"
 GOOD_ENDPOINTS_FILE="$WG_DIR/warp-endpoints.good"
 BAD_ENDPOINTS_FILE="$WG_DIR/warp-endpoints.bad"
 SERVICE_FILE="/etc/systemd/system/wireproxy.service"
+SANDBOX_MIN_SYSTEMD="247"  # с этой версии systemd есть LoadCredential
+# Версия wireproxy закреплена вместе с суммами архивов: см. wireproxy_release_asset.
+WIREPROXY_VERSION="v1.1.3"
+WIREPROXY_RELEASE_BASE="https://github.com/windtf/wireproxy/releases/download"
+WIREPROXY_INSTALL_PATH="/usr/local/bin/wireproxy"
 TEST_URL="https://www.cloudflare.com/cdn-cgi/trace"
 TEST4_URL="https://1.1.1.1/cdn-cgi/trace"
 TEST6_URL="https://[2606:4700:4700::1111]/cdn-cgi/trace"
 # Эта строка отличает раздел [Resolve], поставленный проверкой, от написанного пользователем.
 PIN_COMMENT="# warpwp: IPv6 через туннель не отвечает, имена сайтов идут по IPv4"
+RUN_DIR_PREFIX="/tmp/warp-wireproxy-native"
 TMP_DIR=""
 RESULT_FILE=""
 CANDIDATES_FILE=""
 WARPSCOUT_ACCOUNT_FILE=""
 SCAN_PROXY_CONF=""
 SCAN_PID_FILE=""
-INTERNAL_LOCK_FILE="/var/lock/warpwp-native.lock"
+# Не /var/lock: туда пишет любой пользователь, и чужой файл не дал бы root взять блокировку.
+LOCK_DIR="/var/lib/warpwp"
+INTERNAL_LOCK_FILE="$LOCK_DIR/native.lock"
+CHECK_LOCK_FILE="$LOCK_DIR/check.lock"
+LEGACY_CHECK_LOCK_FILE="/var/lock/warpwp-check.lock"
 INTERNAL_LOCK_HELD="0"
 SCAN_TRANSACTION_ACTIVE="0"
 SCAN_ORIGINAL_ENDPOINT=""
 # Починка оставила боевой туннель как есть: он вернулся сам, пока шёл перебор.
 LIVE_TUNNEL_KEPT="0"
+# Этот запуск записал изолированный unit: если он не стартует, есть откат на прежний.
+SERVICE_SANDBOXED="0"
 REGISTRATION_TRANSACTION_ACTIVE="0"
 REGISTRATION_TRANSACTION_DIR=""
 INSTALL_TRANSACTION_ACTIVE="0"
@@ -338,7 +351,7 @@ require_root() { [[ "${EUID}" -eq 0 ]] || { err "Запусти от root."; exi
 
 init_runtime() {
   umask 077
-  TMP_DIR="$(mktemp -d /tmp/warp-wireproxy-native.XXXXXX)" || {
+  TMP_DIR="$(mktemp -d "$RUN_DIR_PREFIX.XXXXXX")" || {
     err "Не удалось создать защищённый временный каталог."
     exit 1
   }
@@ -349,6 +362,47 @@ init_runtime() {
   SCAN_PID_FILE="$TMP_DIR/scan-wireproxy.pid"
   : > "$RESULT_FILE"
   : > "$CANDIDATES_FILE"
+  printf '%s\n' "$$" > "$TMP_DIR/owner.pid"
+}
+
+# Запуск, убитый SIGKILL, не убирает за собой: остаются пробные wireproxy и каталог с копией ключа.
+# Зовётся под внутренней блокировкой: её держатель — единственный владелец пробных экземпляров.
+reap_stale_runs() {
+  local prefix="$1" dir owner pid pid_file dirs=0 stopped=0 failed=0
+  for dir in "$prefix".*; do
+    # /tmp общий: чужие каталоги и ссылки не трогаем.
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" && "$dir" != "$TMP_DIR" ]] || continue
+    owner="$(cat "$dir/owner.pid" 2>/dev/null)" || owner=""
+    if [[ "$owner" =~ ^[1-9][0-9]*$ ]]; then
+      if kill -0 "$owner" 2>/dev/null; then continue; fi  # ждёт блокировку
+    else
+      # Каталог прежней версии или запуска, который ещё не успел записать owner.pid.
+      [[ -n "$(find "$dir" -maxdepth 0 -mmin +60 2>/dev/null)" ]] || continue
+    fi
+    for pid_file in "$dir/scan-wireproxy.pid" "$dir"/race/*/scan-wireproxy.pid; do
+      pid="$(cat "$pid_file" 2>/dev/null)" || continue
+      # Номер мог достаться другому процессу: у своего в командной строке конфиг из этого каталога.
+      [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -qaF -- "$dir/" "/proc/$pid/cmdline" 2>/dev/null || continue
+      SCAN_PID_FILE="$pid_file" stop_scan_wireproxy
+      stopped=$((stopped + 1))
+    done
+    if [[ "$dir" == "$prefix".* ]] && rm -rf -- "$dir"; then dirs=$((dirs + 1)); else failed=1; fi
+  done
+  [[ "$dirs" -eq 0 && "$stopped" -eq 0 ]] || warn "Убраны остатки прерванных запусков: каталогов $dirs, пробных wireproxy $stopped."
+  return "$failed"
+}
+
+# Права меняются только у созданного здесь каталога: путь могли переопределить на существующий.
+ensure_lock_dir() {
+  local dir="$1"
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    mkdir -p -- "$dir" || return 1
+    chmod 0700 -- "$dir" || return 1
+  fi
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || {
+    err "Каталог блокировок $dir — не каталог, ссылка или принадлежит другому пользователю."
+    return 1
+  }
 }
 
 acquire_internal_lock() {
@@ -356,8 +410,8 @@ acquire_internal_lock() {
     err "Не найден flock: установи util-linux."
     return 1
   }
-  mkdir -p "$(dirname "$INTERNAL_LOCK_FILE")"
-  exec 9>"$INTERNAL_LOCK_FILE"
+  ensure_lock_dir "$(dirname "$INTERNAL_LOCK_FILE")" || return 1
+  exec 9>"$INTERNAL_LOCK_FILE" || return 1
   if ! flock -n 9; then
     log "Другая установка или проверка WARP ещё идёт, жду до двух минут..."
     if ! flock -w 120 9; then
@@ -396,80 +450,110 @@ install_deps() {
   elif command -v apk >/dev/null 2>&1; then install_deps_apk
   else warn "Неизвестный пакетный менеджер. Убедись, что curl, python3, wg и systemctl установлены."; fi
   local missing=()
-  for cmd in curl wget grep sed awk python3 mktemp flock wg ip ss systemctl sort head cut uniq tar; do command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd"); done
+  for cmd in curl wget grep sed awk python3 mktemp flock wg ip ss systemctl sort head cut uniq tar sha256sum; do command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd"); done
   [[ "${#missing[@]}" -eq 0 ]] || { err "Не найдены команды: ${missing[*]}"; exit 1; }
   ok "Зависимости готовы."
 }
 
 find_wireproxy_bin() {
   if command -v wireproxy >/dev/null 2>&1; then command -v wireproxy; return 0; fi
-  for p in /usr/local/bin/wireproxy /usr/bin/wireproxy /opt/bin/wireproxy; do [[ -x "$p" ]] && echo "$p" && return 0; done
+  for p in "$WIREPROXY_INSTALL_PATH" /usr/bin/wireproxy /opt/bin/wireproxy; do [[ -x "$p" ]] && echo "$p" && return 0; done
   return 1
 }
 
-select_wireproxy_release_url() {
-  local arch="$1" metadata_file="$2"
-  "${PYTHON_BIN:-python3}" - "$arch" "$metadata_file" <<'PY'
-import json, pathlib, re, sys
+# Архив релиза WIREPROXY_VERSION и его SHA-256 (из checksums.txt релиза) для архитектуры uname -m.
+wireproxy_release_asset() {
+  case "$1" in
+    x86_64|amd64) echo "wireproxy_linux_amd64.tar.gz e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c" ;;
+    aarch64|arm64) echo "wireproxy_linux_arm64.tar.gz 370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6" ;;
+    armv7l|armv7|armhf) echo "wireproxy_linux_arm.tar.gz 19bbc5571f8f7a00e35f6f0d653201f25de2ce1a25659e4a45fb9e00929c954c" ;;
+    i386|i686) echo "wireproxy_linux_386.tar.gz e24340318d5e9ea5f9e5746ec80370736d8712c76c5fa9868d449d69d2373244" ;;
+    riscv64) echo "wireproxy_linux_riscv64.tar.gz 2f479611893a61cc63019f2605ee5c6590d4a9d1ee57feb56effa7cd41c92cb5" ;;
+    s390x) echo "wireproxy_linux_s390x.tar.gz 91e908a91bee262b4c92281ca61e5ff434b1bc866d02b794a18c3dababe7cdfa" ;;
+    mips) echo "wireproxy_linux_mips.tar.gz 31cd2917f31617d8527bfe5dce840b0bc2373c3f9750820e88af3ff4295af867" ;;
+    *) return 1 ;;
+  esac
+}
 
-machine = sys.argv[1].lower()
-asset_arches = {
-    "x86_64": ("amd64",),
-    "amd64": ("amd64",),
-    "aarch64": ("arm64",),
-    "arm64": ("arm64",),
-    "armv7l": ("arm", "armv7", "armv7l", "armhf"),
-    "armv7": ("arm", "armv7", "armv7l", "armhf"),
-    "armhf": ("arm", "armv7", "armv7l", "armhf"),
-}.get(machine, (machine,))
+# Файл с битом x ещё не рабочий wireproxy: оборванная загрузка прежних версий оставляла обрезанный бинарь.
+wireproxy_runs() {
+  local out
+  out="$("$1" --version 2>&1)" || return 1
+  [[ "$out" == *wireproxy* ]]
+}
 
-try:
-    data = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-except (OSError, ValueError):
-    sys.exit(1)
+# Скачивает архив $1 в каталог $3, сверяет с суммой $2 и распаковывает в $3/extract.
+fetch_wireproxy_release() {
+  local archive="$1" sum="$2" work="$3"
+  curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 "$WIREPROXY_RELEASE_BASE/$WIREPROXY_VERSION/$archive" -o "$work/$archive" || {
+    err "Не удалось скачать $archive."
+    return 1
+  }
+  printf '%s  %s\n' "$sum" "$work/$archive" | sha256sum -c - >/dev/null 2>&1 || {
+    err "Контрольная сумма $archive не совпала с ожидаемой; файл отброшен."
+    return 1
+  }
+  mkdir "$work/extract" || return 1
+  tar -xzf "$work/$archive" -C "$work/extract" || { err "Не удалось распаковать $archive."; return 1; }
+}
 
-for asset in data.get("assets", []):
-    name = str(asset.get("name", "")).lower()
-    url = str(asset.get("browser_download_url", ""))
-    # Match the release filename's architecture component exactly.  In
-    # particular, linux_arm must never be selected by matching linux_arm64.
-    match = re.search(r"(?:^|[_-])linux[_-]([a-z0-9]+)(?:[_.-]|$)", name)
-    if match and match.group(1) in asset_arches and url:
-        print(url)
-        sys.exit(0)
-sys.exit(1)
-PY
+# Пробный запуск — уже рядом с целью: /tmp бывает смонтирован с noexec.
+place_wireproxy() {
+  local bin="$1" dir staged
+  dir="$(dirname "$WIREPROXY_INSTALL_PATH")" || return 1
+  # umask 077 из init_runtime закрыл бы новый каталог от остальных пользователей.
+  [[ -d "$dir" ]] || { mkdir -p "$dir" && chmod 0755 "$dir"; } || return 1
+  staged="$(mktemp "$WIREPROXY_INSTALL_PATH.new.XXXXXX")" || return 1
+  if ! install -m 0755 "$bin" "$staged"; then
+    err "Не удалось записать $staged."
+  elif ! wireproxy_runs "$staged"; then
+    err "Скачанный wireproxy не запускается на этом сервере."
+  elif ! mv -f "$staged" "$WIREPROXY_INSTALL_PATH"; then
+    err "Не удалось установить $WIREPROXY_INSTALL_PATH."
+  else
+    return 0
+  fi
+  rm -f "$staged"
+  return 1
 }
 
 install_wireproxy_from_release() {
-  local arch url metadata tmp tmpdir bin
-  arch="$(uname -m)"
-  log "Пытаюсь скачать wireproxy из GitHub Releases для архитектуры: $arch"
-  metadata="$TMP_DIR/wireproxy-release.json"
-  curl -fsSL --max-time 20 'https://api.github.com/repos/windtf/wireproxy/releases/latest' -o "$metadata" || return 1
-  url="$(select_wireproxy_release_url "$arch" "$metadata")" || true
-  [[ -z "$url" ]] && return 1
-  tmp="$TMP_DIR/wireproxy-download"; tmpdir="$TMP_DIR/wireproxy-extract"; mkdir -p "$tmpdir"
-  curl -fL "$url" -o "$tmp"
-  if [[ "$url" == *.zip ]]; then unzip -q "$tmp" -d "$tmpdir"; elif [[ "$url" == *.tar.gz || "$url" == *.tgz ]]; then tar -xzf "$tmp" -C "$tmpdir"; else cp "$tmp" "$tmpdir/wireproxy"; fi
-  bin="$(find "$tmpdir" -type f \( -name 'wireproxy' -o -name 'wireproxy-*' \) | head -n1 || true)"
-  [[ -n "$bin" ]] || return 1
-  install -m 0755 "$bin" /usr/local/bin/wireproxy || return 1
-  rm -rf "$tmp" "$tmpdir"
-  ok "wireproxy установлен: /usr/local/bin/wireproxy"
+  local arch asset work bin="" rc=1
+  arch="$(uname -m)" || return 1
+  asset="$(wireproxy_release_asset "$arch")" || { warn "Для архитектуры $arch готового архива wireproxy нет."; return 1; }
+  log "Скачиваю wireproxy $WIREPROXY_VERSION для архитектуры: $arch"
+  work="$(mktemp -d "$TMP_DIR/wireproxy.XXXXXX")" || return 1
+  if fetch_wireproxy_release "${asset% *}" "${asset#* }" "$work"; then
+    bin="$(find "$work/extract" -type f -name wireproxy | head -n1)" || bin=""
+    if [[ -z "$bin" ]]; then err "В архиве ${asset% *} нет файла wireproxy."
+    elif place_wireproxy "$bin"; then rc=0; fi
+  fi
+  rm -rf -- "$work"
+  [[ "$rc" -eq 0 ]] || return 1
+  ok "wireproxy установлен: $WIREPROXY_INSTALL_PATH"
 }
 install_wireproxy_from_go() {
-  warn "Готового релиза wireproxy не нашёл. Пробую собрать через Go."
+  warn "Готовый релиз wireproxy установить не удалось. Пробую собрать через Go."
   if command -v apt-get >/dev/null 2>&1; then apt-get update -y || true; DEBIAN_FRONTEND=noninteractive apt-get install -y golang-go
   elif command -v dnf >/dev/null 2>&1; then dnf install -y golang
   elif command -v yum >/dev/null 2>&1; then yum install -y golang
   elif command -v apk >/dev/null 2>&1; then apk add --no-cache go; fi
-  command -v go >/dev/null 2>&1 || { err "Go не установлен, собрать wireproxy не удалось."; exit 1; }
+  command -v go >/dev/null 2>&1 || { err "Go не установлен, собрать wireproxy не удалось."; return 1; }
   # Репозиторий переехал: go.mod объявляет новый путь, по старому go install отказывает.
-  GOBIN=/usr/local/bin go install github.com/windtf/wireproxy/cmd/wireproxy@latest
-  find_wireproxy_bin >/dev/null 2>&1 || { err "wireproxy не появился после go install."; exit 1; }
+  GOBIN="$(dirname "$WIREPROXY_INSTALL_PATH")" go install "github.com/windtf/wireproxy/cmd/wireproxy@$WIREPROXY_VERSION" || { err "go install wireproxy завершился с ошибкой."; return 1; }
+  find_wireproxy_bin >/dev/null 2>&1 || { err "wireproxy не появился после go install."; return 1; }
 }
-ensure_wireproxy_installed() { find_wireproxy_bin >/dev/null 2>&1 && { ok "wireproxy уже установлен: $(find_wireproxy_bin)"; return 0; }; install_wireproxy_from_release || install_wireproxy_from_go; }
+ensure_wireproxy_installed() {
+  local bin
+  if bin="$(find_wireproxy_bin)"; then
+    if wireproxy_runs "$bin"; then ok "wireproxy уже установлен: $bin"; return 0; fi
+    warn "Найденный wireproxy не запускается: $bin. Устанавливаю заново."
+  fi
+  install_wireproxy_from_release || install_wireproxy_from_go || return 1
+  bin="$(find_wireproxy_bin)" || { err "wireproxy не найден после установки."; return 1; }
+  # Установленный бинарь может заслонять другой, стоящий в PATH раньше.
+  wireproxy_runs "$bin" || { err "Первым в PATH остаётся неработающий wireproxy: $bin. Удали его и повтори установку."; return 1; }
+}
 
 snapshot_install_file() {
   local target="$1" name="$2"
@@ -594,7 +678,25 @@ validate_account_pair() {
   [[ -s "$account_file" && -s "$private_file" ]] || return 1
   wg pubkey < "$private_file" >/dev/null 2>&1 || return 1
   python3 - "$account_file" <<'PY'
-import json, sys
+import ipaddress, json, re, sys
+
+# Поля попадают в конфиги как есть: перевод строки в любом из них добавил бы туда чужие строки.
+def is_ip(kind, value):
+    # Набор символов отдельно: IPv6Address принимает любой текст после "%".
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9A-Fa-f:.]+', value):
+        return False
+    try:
+        kind(value)
+    except ValueError:
+        return False
+    return True
+
+def is_endpoint(value):
+    match = re.fullmatch(r'(?:\[([0-9A-Fa-f:.]+)\]|[A-Za-z0-9.-]+):([0-9]{1,5})', value) if isinstance(value, str) else None
+    if not match or not 1 <= int(match.group(2)) <= 65535:
+        return False
+    return match.group(1) is None or is_ip(ipaddress.IPv6Address, match.group(1))
+
 with open(sys.argv[1], encoding='utf-8') as fh:
     data = json.load(fh)
 if not isinstance(data, dict) or not all(data.get(k) for k in ('id', 'token')):
@@ -604,15 +706,16 @@ if not isinstance(config, dict):
     raise SystemExit(1)
 interface = config.get('interface')
 addresses = interface.get('addresses') if isinstance(interface, dict) else None
-if not isinstance(addresses, dict) or not all(isinstance(addresses.get(k), str) and addresses[k] for k in ('v4', 'v6')):
+if not isinstance(addresses, dict) or not is_ip(ipaddress.IPv4Address, addresses.get('v4')) or not is_ip(ipaddress.IPv6Address, addresses.get('v6')):
     raise SystemExit(1)
 peers = config.get('peers')
 if not isinstance(peers, list) or not peers or not isinstance(peers[0], dict):
     raise SystemExit(1)
 endpoint = peers[0].get('endpoint')
-if not isinstance(peers[0].get('public_key'), str) or not peers[0]['public_key']:
+public_key = peers[0].get('public_key')
+if not isinstance(public_key, str) or not re.fullmatch(r'[A-Za-z0-9+/]{43}=', public_key):
     raise SystemExit(1)
-if not isinstance(endpoint, dict) or not isinstance(endpoint.get('host'), str) or not endpoint['host']:
+if not isinstance(endpoint, dict) or not is_endpoint(endpoint.get('host')):
     raise SystemExit(1)
 PY
 }
@@ -721,6 +824,7 @@ PY
 
 write_configs() {
   local cfg private address_v4 address_v6 peer_public endpoint
+  validate_account_pair "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE" || { err "WARP account не прошёл проверку: конфиги не записаны."; return 1; }
   cfg="$(json_get_config)" || return 1
   private="$(echo "$cfg" | awk -F= '/^PRIVATE_KEY=/{print substr($0,index($0,"=")+1)}')"
   address_v4="$(echo "$cfg" | awk -F= '/^ADDRESS_V4=/{print substr($0,index($0,"=")+1)}')"
@@ -800,9 +904,18 @@ set_endpoint() {
     sed -i "s#^Endpoint[[:space:]]*=.*#Endpoint = $ep#I" "$file" || { err "Не удалось обновить Endpoint в $file."; return 1; }
   done
 }
-create_service() {
-  local bin; bin="$(find_wireproxy_bin)"
-  cat > "$SERVICE_FILE" <<EOF_SERVICE || return 1
+# awk дочитывает вывод до конца: оборванный systemctl под pipefail дал бы ложную ошибку.
+systemd_version() { systemctl --version 2>/dev/null | awk 'NR == 1 && $2 ~ /^[0-9]+$/ { print $2 }'; }
+service_sandbox_supported() {
+  local version
+  version="$(systemd_version)" || return 1
+  [[ "$version" =~ ^[0-9]+$ && "$version" -ge "$SANDBOX_MIN_SYSTEMD" ]]
+}
+# Изолированный unit запускает wireproxy от динамического пользователя. Конфиг с ключом остаётся
+# доступен только root: systemd передаёт его копию заново при каждом старте.
+service_unit_text() {
+  local bin="$1" sandboxed="$2"
+  cat <<EOF_UNIT || return 1
 [Unit]
 Description=WireProxy for WARP
 Documentation=https://github.com/windtf/wireproxy
@@ -811,19 +924,77 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$bin -c $PROXY_CONF
+EOF_UNIT
+  if [[ "$sandboxed" == "1" ]]; then
+    cat <<EOF_UNIT || return 1
+DynamicUser=yes
+LoadCredential=conf:$PROXY_CONF
+ExecStart=$bin -c \${CREDENTIALS_DIRECTORY}/conf
+EOF_UNIT
+  else
+    printf 'ExecStart=%s -c %s\n' "$bin" "$PROXY_CONF" || return 1
+  fi
+  cat <<'EOF_UNIT' || return 1
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+EOF_UNIT
+  if [[ "$sandboxed" == "1" ]]; then
+    if [[ "$SOCKS_PORT" -lt 1024 ]]; then
+      # В своём пространстве пользователей (PrivateUsers) порт ниже 1024 не занять.
+      printf '%s\n' 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' 'AmbientCapabilities=CAP_NET_BIND_SERVICE' || return 1
+    else
+      printf '%s\n' 'CapabilityBoundingSet=' 'AmbientCapabilities=' 'PrivateUsers=true' || return 1
+    fi
+    cat <<'EOF_UNIT' || return 1
+NoNewPrivileges=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+PrivateDevices=true
+PrivateTmp=true
+ProcSubset=pid
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @sandbox
+UMask=0077
+EOF_UNIT
+  fi
+  cat <<'EOF_UNIT'
 
 [Install]
 WantedBy=multi-user.target
-EOF_SERVICE
+EOF_UNIT
+}
+create_service() {
+  local bin sandboxed="0" kind="без изоляции, от root"
+  bin="$(find_wireproxy_bin)"
+  if [[ "${1:-}" != "plain" ]] && service_sandbox_supported; then sandboxed="1"; kind="изолированный, без прав root"; fi
+  service_unit_text "$bin" "$sandboxed" > "$SERVICE_FILE" || return 1
+  SERVICE_SANDBOXED="$sandboxed"
   # umask 077 из init_runtime давал 0600, и systemd ругался на недоступный unit.
   chmod 0644 "$SERVICE_FILE" || return 1
   systemctl daemon-reload || return 1
   systemctl enable wireproxy >/dev/null 2>&1 || return 1
-  ok "wireproxy.service создан."
+  ok "wireproxy.service создан ($kind)."
+}
+# Старое ядро, свой профиль безопасности или бинарь в домашнем каталоге могут не дать изолированной
+# службе стартовать: прежний unit лучше, чем отсутствие прокси.
+fall_back_to_plain_service() {
+  [[ "$SERVICE_SANDBOXED" == "1" ]] || return 1
+  warn "wireproxy не запустился в изолированном unit: возвращаю прежний, без изоляции."
+  create_service plain
 }
 ensure_service_exists() { [[ -f "$SERVICE_FILE" ]] || systemctl list-unit-files 2>/dev/null | grep -q '^wireproxy\.service' && return 0; find_wireproxy_bin >/dev/null 2>&1 && [[ -f "$PROXY_CONF" ]] && { create_service; return 0; }; return 1; }
 # wireproxy занимает порт за доли секунды. Опрос вместо фиксированного
@@ -1112,11 +1283,24 @@ stop_scan_wireproxy() {
   kill -9 "$pid" 2>/dev/null || true
 }
 
+# flock держится, пока открыта хоть одна копия дескриптора: wireproxy, переживший убитых родителей,
+# не давал бы запуститься следующим проверкам. Кроме fd 9 наследуются дескрипторы менеджера и flock из
+# cron, поэтому закрываются все. Только в подоболочке перед exec.
+close_inherited_fds() {
+  local path fd
+  if [[ ! -d /proc/self/fd ]]; then exec 9>&-; return; fi
+  for path in /proc/self/fd/*; do
+    fd="${path##*/}"
+    # Сбой на одном номере не должен оставить открытыми остальные.
+    if [[ "$fd" =~ ^[0-9]+$ ]] && ((fd > 2)); then eval "exec ${fd}>&-" 2>/dev/null || true; fi
+  done
+}
+
 restart_scan_wireproxy() {
   local bin
   bin="$(find_wireproxy_bin)" || { err "wireproxy бинарник не найден для scan-инстанса."; return 1; }
   stop_scan_wireproxy
-  "$bin" -c "$SCAN_PROXY_CONF" >"$TMP_DIR/scan-wireproxy.log" 2>&1 &
+  ( close_inherited_fds; exec "$bin" -c "$SCAN_PROXY_CONF" ) >"$TMP_DIR/scan-wireproxy.log" 2>&1 &
   echo $! > "$SCAN_PID_FILE"
   wait_for_socks_port "$SCAN_SOCKS_HOST" "$SCAN_SOCKS_PORT" || {
     err "Теневой wireproxy не поднял SOCKS5 $SCAN_SOCKS_HOST:$SCAN_SOCKS_PORT."
@@ -1550,7 +1734,7 @@ merge_address_lines() {
 # трафик мимо WARP. Строка по умолчанию переписывается один раз, своё расписание не трогается.
 speed_up_schedule() {
   local staged line
-  line='^\*/10 \* \* \* \* root ((/usr/bin/)?flock -n [^ ]+ )?[^ ]*warp-wireproxy-native\.sh --check --scan-count [0-9]+( --enough-good 1)?( >> [^ ]+ 2>&1)?$'
+  line='^\*/10 \* \* \* \* root ((/usr/bin/)?flock -n (-o )?[^ ]+ )?[^ ]*warp-wireproxy-native\.sh --check --scan-count [0-9]+( --enough-good 1)?( >> [^ ]+ 2>&1)?$'
   grep -qE "$line" "$CRON_FILE" 2>/dev/null || return 0
   ! grep -qxF "$CRON_MARKER" "$CRON_FILE" || return 0
   staged="$(mktemp "$CRON_FILE.XXXXXX")" || return 1
@@ -1561,6 +1745,26 @@ speed_up_schedule() {
   fi
   rm -f "$staged"
   return 1
+}
+
+# Строки планировщика прежних версий берут блокировку в /var/lock и без -o: её дескриптор наследовали
+# все потомки проверки. Переводятся один раз, остальное содержимое файла не меняется.
+migrate_scheduler_lock() {
+  local file staged failed=0
+  for file in "$CRON_FILE" "$TIMER_SERVICE_FILE"; do
+    grep -qF -- "flock -n $LEGACY_CHECK_LOCK_FILE " "$file" 2>/dev/null || continue
+    staged="$(mktemp "$file.XXXXXX")" || { failed=1; continue; }
+    if sed "s#flock -n ${LEGACY_CHECK_LOCK_FILE//./\\.} #flock -n -o $CHECK_LOCK_FILE #g" "$file" > "$staged" &&
+      chmod 0644 "$staged" && mv -f "$staged" "$file"; then
+      log "Блокировка проверки перенесена в $CHECK_LOCK_FILE: $file"
+    else
+      rm -f "$staged"
+      failed=1
+      continue
+    fi
+    if [[ "$file" == "$TIMER_SERVICE_FILE" ]]; then systemctl daemon-reload || failed=1; fi
+  done
+  return "$failed"
 }
 
 tunnel_loses_requests() {
@@ -1601,6 +1805,7 @@ run_check_and_repair() {
   [[ -f "$PROXY_CONF" ]] || { err "Не найден $PROXY_CONF. Сначала запусти обычную установку без --check."; exit 1; }
   find_wireproxy_bin >/dev/null 2>&1 || { err "wireproxy не найден. Сначала запусти обычную установку без --check."; exit 1; }
   speed_up_schedule || warn "Не удалось ускорить расписание проверки: $CRON_FILE"
+  migrate_scheduler_lock || warn "Не удалось перевести планировщик на блокировку $CHECK_LOCK_FILE."
   load_socks_bind_from_proxy || exit 1
   cleanup_system_warp_routes || exit 1
   if service_switched_off; then
@@ -1609,7 +1814,7 @@ run_check_and_repair() {
   fi
   log "Режим проверки: проверяю текущий WARP без переустановки и без apt update."
   ensure_service_exists || create_service
-  ensure_wireproxy_ready_for_check || exit 1
+  ensure_wireproxy_ready_for_check || { fall_back_to_plain_service && ensure_wireproxy_ready_for_check; } || exit 1
   check_port || exit 1
   # Сбой здесь не отменяет проверку: чинить endpoint всё равно нужно.
   merge_address_lines || warn "Объединить строки Address не удалось, проверяю как есть."
@@ -1693,12 +1898,14 @@ EOF_RESULT
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
-  stop_race
-  stop_scan_wireproxy
-  rollback_registration_transaction
-  rollback_install_transaction
-  rollback_scan_transaction
-  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" && "$TMP_DIR" == /tmp/warp-wireproxy-native.* ]]; then rm -rf -- "$TMP_DIR"; fi
+  # set -e действует и в обработчике EXIT: сбой одного шага отменил бы остальные откаты, оставил
+  # на диске копию закрытого ключа и подменил код выхода. О своём сбое откаты сообщают сами.
+  stop_race || true
+  stop_scan_wireproxy || true
+  rollback_registration_transaction || true
+  rollback_install_transaction || true
+  rollback_scan_transaction || true
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" && "$TMP_DIR" == "$RUN_DIR_PREFIX".* ]]; then rm -rf -- "$TMP_DIR" || true; fi
   if [[ "$INTERNAL_LOCK_HELD" == "1" ]]; then flock -u 9 2>/dev/null || true; fi
   return "$rc"
 }
@@ -1712,17 +1919,20 @@ main() {
   if [[ "$CHECK_ONLY" == "1" ]]; then
     check_deps_light
     acquire_internal_lock
+    reap_stale_runs "$RUN_DIR_PREFIX" || warn "Не удалось убрать остатки прерванных запусков."
     run_check_and_repair
     exit 0
   fi
   if command -v flock >/dev/null 2>&1; then
     acquire_internal_lock
+    reap_stale_runs "$RUN_DIR_PREFIX" || warn "Не удалось убрать остатки прерванных запусков."
     install_deps
   else
     # На совсем минимальной системе сначала ставим util-linux вместе с
     # остальными зависимостями, после чего уже можем сериализовать мутации.
     install_deps
     acquire_internal_lock
+    reap_stale_runs "$RUN_DIR_PREFIX" || warn "Не удалось убрать остатки прерванных запусков."
   fi
   cleanup_system_warp_routes || exit 1
   ensure_wireproxy_installed || exit 1
@@ -1731,7 +1941,7 @@ main() {
   register_warp_account || exit 1
   write_configs || exit 1
   create_service || exit 1
-  restart_wireproxy || exit 1
+  restart_wireproxy || { fall_back_to_plain_service && restart_wireproxy; } || exit 1
   check_port || exit 1
   select_best_endpoint
   choose_family ipv4-ok || exit 1
