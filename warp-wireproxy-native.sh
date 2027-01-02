@@ -69,6 +69,7 @@ PRIVATE_KEY_FILE="$WG_DIR/warp-private.key"
 GOOD_ENDPOINTS_FILE="$WG_DIR/warp-endpoints.good"
 BAD_ENDPOINTS_FILE="$WG_DIR/warp-endpoints.bad"
 SERVICE_FILE="/etc/systemd/system/wireproxy.service"
+SANDBOX_MIN_SYSTEMD="247"  # с этой версии systemd есть LoadCredential
 # Версия wireproxy закреплена вместе с суммами архивов: см. wireproxy_release_asset.
 WIREPROXY_VERSION="v1.1.3"
 WIREPROXY_RELEASE_BASE="https://github.com/windtf/wireproxy/releases/download"
@@ -95,6 +96,8 @@ SCAN_TRANSACTION_ACTIVE="0"
 SCAN_ORIGINAL_ENDPOINT=""
 # Починка оставила боевой туннель как есть: он вернулся сам, пока шёл перебор.
 LIVE_TUNNEL_KEPT="0"
+# Этот запуск записал изолированный unit: если он не стартует, есть откат на прежний.
+SERVICE_SANDBOXED="0"
 REGISTRATION_TRANSACTION_ACTIVE="0"
 REGISTRATION_TRANSACTION_DIR=""
 INSTALL_TRANSACTION_ACTIVE="0"
@@ -901,9 +904,18 @@ set_endpoint() {
     sed -i "s#^Endpoint[[:space:]]*=.*#Endpoint = $ep#I" "$file" || { err "Не удалось обновить Endpoint в $file."; return 1; }
   done
 }
-create_service() {
-  local bin; bin="$(find_wireproxy_bin)"
-  cat > "$SERVICE_FILE" <<EOF_SERVICE || return 1
+# awk дочитывает вывод до конца: оборванный systemctl под pipefail дал бы ложную ошибку.
+systemd_version() { systemctl --version 2>/dev/null | awk 'NR == 1 && $2 ~ /^[0-9]+$/ { print $2 }'; }
+service_sandbox_supported() {
+  local version
+  version="$(systemd_version)" || return 1
+  [[ "$version" =~ ^[0-9]+$ && "$version" -ge "$SANDBOX_MIN_SYSTEMD" ]]
+}
+# Изолированный unit запускает wireproxy от динамического пользователя. Конфиг с ключом остаётся
+# доступен только root: systemd передаёт его копию заново при каждом старте.
+service_unit_text() {
+  local bin="$1" sandboxed="$2"
+  cat <<EOF_UNIT || return 1
 [Unit]
 Description=WireProxy for WARP
 Documentation=https://github.com/windtf/wireproxy
@@ -912,19 +924,77 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$bin -c $PROXY_CONF
+EOF_UNIT
+  if [[ "$sandboxed" == "1" ]]; then
+    cat <<EOF_UNIT || return 1
+DynamicUser=yes
+LoadCredential=conf:$PROXY_CONF
+ExecStart=$bin -c \${CREDENTIALS_DIRECTORY}/conf
+EOF_UNIT
+  else
+    printf 'ExecStart=%s -c %s\n' "$bin" "$PROXY_CONF" || return 1
+  fi
+  cat <<'EOF_UNIT' || return 1
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+EOF_UNIT
+  if [[ "$sandboxed" == "1" ]]; then
+    if [[ "$SOCKS_PORT" -lt 1024 ]]; then
+      # В своём пространстве пользователей (PrivateUsers) порт ниже 1024 не занять.
+      printf '%s\n' 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' 'AmbientCapabilities=CAP_NET_BIND_SERVICE' || return 1
+    else
+      printf '%s\n' 'CapabilityBoundingSet=' 'AmbientCapabilities=' 'PrivateUsers=true' || return 1
+    fi
+    cat <<'EOF_UNIT' || return 1
+NoNewPrivileges=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+PrivateDevices=true
+PrivateTmp=true
+ProcSubset=pid
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @sandbox
+UMask=0077
+EOF_UNIT
+  fi
+  cat <<'EOF_UNIT'
 
 [Install]
 WantedBy=multi-user.target
-EOF_SERVICE
+EOF_UNIT
+}
+create_service() {
+  local bin sandboxed="0" kind="без изоляции, от root"
+  bin="$(find_wireproxy_bin)"
+  if [[ "${1:-}" != "plain" ]] && service_sandbox_supported; then sandboxed="1"; kind="изолированный, без прав root"; fi
+  service_unit_text "$bin" "$sandboxed" > "$SERVICE_FILE" || return 1
+  SERVICE_SANDBOXED="$sandboxed"
   # umask 077 из init_runtime давал 0600, и systemd ругался на недоступный unit.
   chmod 0644 "$SERVICE_FILE" || return 1
   systemctl daemon-reload || return 1
   systemctl enable wireproxy >/dev/null 2>&1 || return 1
-  ok "wireproxy.service создан."
+  ok "wireproxy.service создан ($kind)."
+}
+# Старое ядро, свой профиль безопасности или бинарь в домашнем каталоге могут не дать изолированной
+# службе стартовать: прежний unit лучше, чем отсутствие прокси.
+fall_back_to_plain_service() {
+  [[ "$SERVICE_SANDBOXED" == "1" ]] || return 1
+  warn "wireproxy не запустился в изолированном unit: возвращаю прежний, без изоляции."
+  create_service plain
 }
 ensure_service_exists() { [[ -f "$SERVICE_FILE" ]] || systemctl list-unit-files 2>/dev/null | grep -q '^wireproxy\.service' && return 0; find_wireproxy_bin >/dev/null 2>&1 && [[ -f "$PROXY_CONF" ]] && { create_service; return 0; }; return 1; }
 # wireproxy занимает порт за доли секунды. Опрос вместо фиксированного
@@ -1744,7 +1814,7 @@ run_check_and_repair() {
   fi
   log "Режим проверки: проверяю текущий WARP без переустановки и без apt update."
   ensure_service_exists || create_service
-  ensure_wireproxy_ready_for_check || exit 1
+  ensure_wireproxy_ready_for_check || { fall_back_to_plain_service && ensure_wireproxy_ready_for_check; } || exit 1
   check_port || exit 1
   # Сбой здесь не отменяет проверку: чинить endpoint всё равно нужно.
   merge_address_lines || warn "Объединить строки Address не удалось, проверяю как есть."
@@ -1871,7 +1941,7 @@ main() {
   register_warp_account || exit 1
   write_configs || exit 1
   create_service || exit 1
-  restart_wireproxy || exit 1
+  restart_wireproxy || { fall_back_to_plain_service && restart_wireproxy; } || exit 1
   check_port || exit 1
   select_best_endpoint
   choose_family ipv4-ok || exit 1

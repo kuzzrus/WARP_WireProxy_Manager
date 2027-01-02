@@ -746,6 +746,79 @@ for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$
 rollback_install_transaction || fail "rollback install transaction"
 for managed in "$WARP_CONF" "$LEGACY_WARP_CONF" "$PROXY_CONF" "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE" "$GOOD_ENDPOINTS_FILE" "$BAD_ENDPOINTS_FILE" "$SERVICE_FILE"; do cmp -s "$managed" "$managed.before" || fail "rollback must restore $(basename "$managed")"; done
 
+# Where systemd can hand the config over, wireproxy runs without root; elsewhere the old unit stays as it was.
+SYSTEMD_VERSION_LINE=""
+systemctl() { [[ "$*" != "--version" ]] || printf '%s\n' "$SYSTEMD_VERSION_LINE" '+PAM +AUDIT +SELINUX'; }
+for SYSTEMD_VERSION_LINE in 'systemd 247 (247.3-7+deb11u4)' 'systemd 255 (255.4-1ubuntu8.12)'; do
+  expect_true "sandbox on $SYSTEMD_VERSION_LINE" service_sandbox_supported
+done
+for SYSTEMD_VERSION_LINE in 'systemd 246 (246.1)' '' 'garbage' 'systemd v255' 'systemd 255x'; do
+  expect_false "no sandbox on '$SYSTEMD_VERSION_LINE'" service_sandbox_supported
+done
+systemctl() { :; }
+expect_false "no sandbox when systemctl prints nothing" service_sandbox_supported
+systemctl() { return 127; }
+expect_false "no sandbox when systemctl fails" service_sandbox_supported
+
+unit="$tmp_dir/unit-text"
+unit_has() { grep -qxF -- "$1" "$unit"; }
+SOCKS_PORT="1024"
+service_unit_text /opt/bin/wireproxy 1 > "$unit" || fail "sandboxed unit text"
+for line in '[Unit]' '[Service]' '[Install]' 'DynamicUser=yes' "LoadCredential=conf:$PROXY_CONF" \
+  'ExecStart=/opt/bin/wireproxy -c ${CREDENTIALS_DIRECTORY}/conf' 'PrivateUsers=true' 'CapabilityBoundingSet=' 'AmbientCapabilities='; do
+  expect_true "the sandboxed unit has $line" unit_has "$line"
+done
+if grep -q '^User=' "$unit"; then fail "the sandboxed unit must not name a user"; fi
+SOCKS_PORT="1023"
+service_unit_text /opt/bin/wireproxy 1 > "$unit" || fail "sandboxed unit text for a low port"
+expect_true "a low port needs its capability in the bounding set" unit_has 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE'
+expect_true "a low port needs its ambient capability" unit_has 'AmbientCapabilities=CAP_NET_BIND_SERVICE'
+if grep -q 'PrivateUsers' "$unit"; then fail "a low port cannot be bound in a private user namespace"; fi
+SOCKS_PORT="40000"
+
+plain_unit="$tmp_dir/unit-plain"
+cat > "$plain_unit" <<EOF_PLAIN
+[Unit]
+Description=WireProxy for WARP
+Documentation=https://github.com/windtf/wireproxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/bin/wireproxy -c $PROXY_CONF
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_PLAIN
+service_unit_text /opt/bin/wireproxy 0 > "$unit" || fail "plain unit text"
+cmp -s "$unit" "$plain_unit" || fail "the unit for an old systemd must not change"
+
+find_wireproxy_bin() { printf '%s' /opt/bin/wireproxy; }
+systemctl() { [[ "$*" != "--version" ]] || printf '%s\n' "$SYSTEMD_VERSION_LINE"; }
+SYSTEMD_VERSION_LINE='systemd 255 (255.4-1ubuntu8.12)'
+create_service 2>/dev/null || fail "create a sandboxed service"
+service_unit_text /opt/bin/wireproxy 1 > "$unit"
+cmp -s "$SERVICE_FILE" "$unit" || fail "a new systemd gets the sandboxed unit"
+[[ "$SERVICE_SANDBOXED" == "1" ]] || fail "the sandboxed unit must be remembered"
+expect_true "a sandboxed unit can be replaced" fall_back_to_plain_service 2>/dev/null
+cmp -s "$SERVICE_FILE" "$plain_unit" || fail "the fall-back writes the old unit"
+[[ "$SERVICE_SANDBOXED" == "0" ]] || fail "the fall-back must be remembered"
+printf 'own unit\n' > "$SERVICE_FILE"
+expect_false "nothing to fall back from" fall_back_to_plain_service
+[[ "$(cat "$SERVICE_FILE")" == "own unit" ]] || fail "a unit this run did not write must be left alone"
+SERVICE_SANDBOXED="1"
+create_service plain 2>/dev/null || fail "create a plain service"
+cmp -s "$SERVICE_FILE" "$plain_unit" || fail "a plain service can be asked for on any systemd"
+[[ "$SERVICE_SANDBOXED" == "0" ]] || fail "a plain service is not sandboxed"
+SYSTEMD_VERSION_LINE='systemd 246 (246.1)'; SERVICE_SANDBOXED="1"; : > "$SERVICE_FILE"
+create_service 2>/dev/null || fail "create a service on an old systemd"
+cmp -s "$SERVICE_FILE" "$plain_unit" || fail "an old systemd gets the old unit"
+[[ "$SERVICE_SANDBOXED" == "0" ]] || fail "an old systemd has no sandbox"
+
 # The network and systemd a whole run meets, for the script sourced into the same shell.
 fake_host() {
   WG_DIR="$e2e/wg"; PROXY_CONF="$WG_DIR/proxy.conf"; WARP_CONF="$WG_DIR/warp.wireproxy.conf"
@@ -760,7 +833,14 @@ fake_host() {
   check_deps_light() { :; }
   if [[ "$OSTYPE" != linux* ]]; then acquire_internal_lock() { :; }; fi  # no flock in Git Bash
   find_wireproxy_bin() { printf '%s' true; }
-  socks_port_listening() { return 0; }
+  PORT_WAIT_TRIES=3
+  # UNIT_FAILS: the units with which wireproxy never opens its port, "sandboxed" or "any".
+  socks_port_listening() {
+    case "${UNIT_FAILS:-}" in
+      sandboxed) ! grep -qx 'DynamicUser=yes' "$SERVICE_FILE" ;;
+      any) return 1 ;;
+    esac
+  }
   ss() { :; }
   ip() { return 1; }
   systemctl() {
@@ -770,6 +850,8 @@ fake_host() {
     case "$*" in
       *wg-quick@*|*warp-svc*) return 1 ;;
       'is-active --quiet wireproxy') [[ "$state" == "enabled" ]] ;;
+      # Without SYSTEMD_VERSION the version is unknown, and a run writes the unit without a sandbox.
+      --version) [[ -z "${SYSTEMD_VERSION:-}" ]] || printf 'systemd %s (test)\n' "$SYSTEMD_VERSION" ;;
       'is-enabled wireproxy') printf '%s\n' "$state"; [[ "$state" == "enabled" ]] ;;
       *) return 0 ;;
     esac
@@ -1039,6 +1121,38 @@ if [[ "${WARPWP_SKIP_PYTHON_TEST:-0}" != "1" ]]; then
   run_ok run_full_install
   grep -qx "$merged" "$e2e/wg/proxy.conf" || fail "an install writes both addresses on one line"
   expect_false "an install prefers a working IPv6" pinned
+
+  # A server whose kernel or security profile does not let the sandboxed unit start.
+  sandboxed() { grep -qx 'DynamicUser=yes' "$e2e/wg/unit"; }
+  run_fails() {
+    set +e
+    "$1" > "$e2e/out.log" 2>&1
+    check_rc=$?
+    set -e
+    [[ "$check_rc" != "0" ]] || { cat "$e2e/out.log" >&2; fail "$1 must fail when wireproxy does not start"; }
+  }
+  new_host install-sandboxed yes; SYSTEMD_VERSION=255
+  run_ok run_full_install
+  expect_true "an install on a new systemd is sandboxed" sandboxed
+  if grep -q 'в изолированном unit' "$e2e/out.log"; then fail "a sandboxed unit that starts needs no fall-back"; fi
+  new_host install-sandbox-fails yes; UNIT_FAILS=sandboxed
+  run_ok run_full_install
+  expect_false "an install falls back to the old unit" sandboxed
+  grep -q "^ExecStart=true -c $e2e/wg/proxy.conf$" "$e2e/wg/unit" || fail "the old unit reads the config itself"
+  grep -q 'не запустился в изолированном unit' "$e2e/out.log" || fail "the log says the sandbox was given up"
+  # --check writes the unit only when it is missing, and may replace only a unit it has written.
+  rm -f "$e2e/wg/unit"
+  run_ok run_full_check
+  [[ -s "$e2e/wg/unit" ]] || fail "--check must write a missing unit"
+  expect_false "--check falls back to the old unit too" sandboxed
+  printf '%s\n' 'DynamicUser=yes' > "$e2e/wg/unit"
+  run_fails run_full_check
+  expect_true "a unit from an earlier run keeps its sandbox" sandboxed
+  new_host install-nothing-starts yes; UNIT_FAILS=any
+  run_fails run_full_install
+  grep -q 'не запустился в изолированном unit' "$e2e/out.log" || fail "the old unit was not tried"
+  [[ ! -e "$e2e/wg/unit" ]] || fail "a failed install must not leave its unit"
+  SYSTEMD_VERSION=""; UNIT_FAILS=""
 fi
 
 printf '[OK] native policy/stability/cache tests completed\n'
