@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.3.16 — locks of killed runs, a verified wireproxy download (warpwp 1.3.16, native 1.2.13)
+
+- A probe `wireproxy` inherited the descriptors of the check lock and of the
+  native lock. When it outlived its check (the check and its probe subshells
+  killed with `SIGKILL`, by name or as a group), it kept both locks and every
+  scheduled run was refused before it started, with nothing in the log. Probe
+  instances now start without inherited descriptors, new scheduler entries use
+  `flock -n -o`, and the run that takes the lock first removes what a killed
+  run left behind: its probe processes and its temporary directory, which
+  holds copies of the private key.
+- Lock files moved from `/var/lock` to `/var/lib/warpwp`, a directory of root
+  alone. On Debian and Ubuntu `/var/lock` is `/run/lock` with mode 1777: root
+  cannot open a lock file that any local user created there first, so the
+  check never ran. `--check` rewrites the lock path in the cron entry and the
+  timer unit written by older versions once; the rest of the line stays.
+  Removal deletes the new directory.
+- `wireproxy` is downloaded at a pinned version (v1.1.3) and checked against
+  its SHA-256 before it is unpacked. An interrupted download used to be
+  unpacked as far as it went, the truncated binary was installed, and later
+  runs took it for a working one. A binary that does not start is reinstalled.
+  The GitHub API is no longer asked for the latest release, and the Go
+  fallback builds the same pinned version.
+- The exit handler runs every rollback: a failed one used to skip the others,
+  leave the temporary directory behind and replace the exit code.
+- Account fields from the Cloudflare API are checked for their format before
+  they go into the configs: a value with line breaks could add lines to
+  `proxy.conf`.
+
 ## v1.3.15 — a lossy tunnel is restarted (warpwp 1.3.15, native 1.2.12)
 
 - A tunnel can answer `warp=on` and still lose a good share of requests, which

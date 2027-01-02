@@ -15,16 +15,85 @@ expect_false() { local label="$1"; shift; if "$@"; then fail "$label"; fi; }
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-cat > "$tmp_dir/wireproxy-release.json" <<'JSON'
-{"assets":[
-  {"name":"wireproxy_linux_arm64.tar.gz","browser_download_url":"https://example.invalid/arm64"},
-  {"name":"wireproxy_linux_arm.tar.gz","browser_download_url":"https://example.invalid/arm"},
-  {"name":"wireproxy_linux_amd64.tar.gz","browser_download_url":"https://example.invalid/amd64"}
-]}
-JSON
-[[ "$(select_wireproxy_release_url armv7l "$tmp_dir/wireproxy-release.json")" == "https://example.invalid/arm" ]] || fail "ARMv7 must not select ARM64 asset"
-[[ "$(select_wireproxy_release_url aarch64 "$tmp_dir/wireproxy-release.json")" == "https://example.invalid/arm64" ]] || fail "AArch64 asset selection"
-[[ "$(select_wireproxy_release_url x86_64 "$tmp_dir/wireproxy-release.json")" == "https://example.invalid/amd64" ]] || fail "AMD64 asset selection"
+# Each machine gets its own archive; in particular ARMv7 must never get the ARM64 one.
+[[ "$(wireproxy_release_asset armv7l)" == "wireproxy_linux_arm.tar.gz "* ]] || fail "ARMv7 must not select ARM64 asset"
+[[ "$(wireproxy_release_asset aarch64)" == "wireproxy_linux_arm64.tar.gz "* ]] || fail "AArch64 asset selection"
+[[ "$(wireproxy_release_asset x86_64)" == "wireproxy_linux_amd64.tar.gz "* ]] || fail "AMD64 asset selection"
+expect_false "an unknown machine has no asset" wireproxy_release_asset sparc64
+for machine in x86_64 aarch64 armv7l i686 riscv64 s390x mips; do
+  [[ "$(wireproxy_release_asset "$machine")" =~ ^wireproxy_linux_[a-z0-9]+\.tar\.gz\ [0-9a-f]{64}$ ]] || fail "asset line for $machine"
+done
+
+# Only a complete archive with the expected checksum, holding a binary that runs, gets installed.
+(
+  release="$tmp_dir/release"
+  mkdir -p "$release/src" "$release/tmp" "$release/bin"
+  printf '%s\n' '#!/bin/sh' 'echo "wireproxy, version test"' > "$release/src/wireproxy"
+  tar -czf "$release/good.tar.gz" -C "$release/src" wireproxy
+  good_sum="$(sha256sum "$release/good.tar.gz" | cut -d' ' -f1)"
+  TMP_DIR="$release/tmp"
+  WIREPROXY_INSTALL_PATH="$release/bin/wireproxy"
+  PATH="$release/bin:$PATH"
+  ASSET_SUM="$good_sum"; DOWNLOAD=full
+  uname() { echo x86_64; }
+  wireproxy_release_asset() { echo "wireproxy_test.tar.gz $ASSET_SUM"; }
+  install_wireproxy_from_go() { return 1; }
+  curl() {
+    local out="" prev="" arg
+    for arg in "$@"; do [[ "$prev" == "-o" ]] && out="$arg"; prev="$arg"; done
+    echo "$*" >> "$release/curl.log"
+    if [[ "$DOWNLOAD" == "cut" ]]; then
+      head -c "$(($(wc -c < "$release/good.tar.gz") / 2))" "$release/good.tar.gz" > "$out"
+      return 18
+    fi
+    cp "$release/good.tar.gz" "$out"
+  }
+  downloads() { wc -l < "$release/curl.log" | tr -d ' '; }
+  nothing_left() {
+    [[ -z "$(ls -A "$release/bin")" ]] || fail "$1: nothing may be installed"
+    [[ -z "$(ls -A "$TMP_DIR")" ]] || fail "$1: temporary files must be removed"
+  }
+
+  DOWNLOAD="cut"
+  if install_wireproxy_from_release >/dev/null 2>&1; then fail "a cut download must fail"; fi
+  nothing_left "a cut download"
+  DOWNLOAD=full; ASSET_SUM="${good_sum//[0-9]/0}"
+  if install_wireproxy_from_release >/dev/null 2>&1; then fail "a wrong checksum must fail"; fi
+  nothing_left "a wrong checksum"
+
+  # An archive that is intact but does not run here leaves the installed binary alone.
+  printf '%s\n' '#!/bin/sh' 'exit 1' > "$release/src/wireproxy"
+  tar -czf "$release/good.tar.gz" -C "$release/src" wireproxy
+  ASSET_SUM="$(sha256sum "$release/good.tar.gz" | cut -d' ' -f1)"
+  echo previous > "$WIREPROXY_INSTALL_PATH"
+  if install_wireproxy_from_release >/dev/null 2>&1; then fail "a binary that does not run must not be installed"; fi
+  [[ "$(cat "$WIREPROXY_INSTALL_PATH")" == "previous" ]] || fail "a failed install must keep the previous binary"
+  rm -f "$WIREPROXY_INSTALL_PATH"
+  nothing_left "a binary that does not run"
+
+  printf '%s\n' '#!/bin/sh' 'echo "wireproxy, version test"' > "$release/src/wireproxy"
+  tar -czf "$release/good.tar.gz" -C "$release/src" wireproxy
+  ASSET_SUM="$(sha256sum "$release/good.tar.gz" | cut -d' ' -f1)"
+  : > "$release/curl.log"
+  expect_true "a good archive installs" install_wireproxy_from_release 2>/dev/null
+  [[ -x "$WIREPROXY_INSTALL_PATH" ]] || fail "the installed binary must be executable"
+  cmp -s "$WIREPROXY_INSTALL_PATH" "$release/src/wireproxy" || fail "the installed binary must match the archive"
+  grep -qF "$WIREPROXY_RELEASE_BASE/$WIREPROXY_VERSION/wireproxy_test.tar.gz" "$release/curl.log" || fail "the pinned version is downloaded"
+
+  # A binary that runs is kept without a download, a broken one is replaced.
+  expect_true "a working binary is enough" ensure_wireproxy_installed 2>/dev/null
+  [[ "$(downloads)" == "1" ]] || fail "a working binary must not be downloaded again"
+  printf '%s\n' '#!/bin/sh' 'exit 1' > "$WIREPROXY_INSTALL_PATH"
+  expect_true "a broken binary is reinstalled" ensure_wireproxy_installed 2>/dev/null
+  [[ "$(downloads)" == "2" ]] || fail "a broken binary must be downloaded again"
+  cmp -s "$WIREPROXY_INSTALL_PATH" "$release/src/wireproxy" || fail "a broken binary must be replaced"
+
+  # A broken binary earlier in PATH would still be the one that runs.
+  mkdir "$release/first"; printf '%s\n' '#!/bin/sh' 'exit 1' > "$release/first/wireproxy"; chmod +x "$release/first/wireproxy"
+  PATH="$release/first:$PATH"
+  if ensure_wireproxy_installed > "$release/out.log" 2>&1; then fail "a broken binary first in PATH must be an error"; fi
+  grep -qF "$release/first/wireproxy" "$release/out.log" || fail "the error must name the broken binary"
+)
 
 [[ "$(normalize_code_list 'hel, arn HEL')" == "HEL,ARN" ]] || fail "normalize_code_list"
 
@@ -248,6 +317,74 @@ apply_best_line "$best_line"
   check "$lossy" 3 "seen once"; check "$lossy" 3 "no restart that could not be recorded"
 )
 
+# A probe wireproxy that outlives a killed run must hold neither its lock nor the one of the cron wrapper.
+if [[ "$OSTYPE" == linux* ]]; then
+(
+  orphan_dir="$tmp_dir/orphan"; mkdir -p "$orphan_dir"
+  : > "$orphan_dir/scan-proxy.conf"
+  printf '%s\n' '#!/usr/bin/env bash' 'exec tail -f "$2"' > "$orphan_dir/wireproxy"
+  chmod +x "$orphan_dir/wireproxy"
+  cat > "$orphan_dir/run.sh" <<'SH'
+source "$1"
+TMP_DIR="$2"; SCAN_PROXY_CONF="$2/scan-proxy.conf"; SCAN_PID_FILE="$2/scan-wireproxy.pid"
+INTERNAL_LOCK_FILE="$2/native.lock"
+find_wireproxy_bin() { printf '%s' "$TMP_DIR/wireproxy"; }
+wait_for_socks_port() { return 0; }
+acquire_internal_lock
+if flock -n "$INTERNAL_LOCK_FILE" true; then exit 1; fi
+restart_scan_wireproxy
+: > "$TMP_DIR/started"
+kill -9 $$
+SH
+  trap 'kill "$(cat "$orphan_dir/scan-wireproxy.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
+  flock -n "$orphan_dir/check.lock" bash "$orphan_dir/run.sh" "$ROOT_DIR/warp-wireproxy-native.sh" "$orphan_dir" > "$orphan_dir/out.log" 2>&1 || true
+  [[ -e "$orphan_dir/started" ]] || { cat "$orphan_dir/out.log" >&2; fail "the killed run did not start its probe"; }
+  orphan="$(cat "$orphan_dir/scan-wireproxy.pid")"
+  is_probe() { tr '\0' ' ' < "/proc/$orphan/cmdline" 2>/dev/null | grep -q '^tail '; }
+  for ((i = 0; i < 50; i++)); do if is_probe; then break; fi; sleep 0.1; done
+  expect_true "the probe outlives the killed run" is_probe
+  expect_true "an orphaned probe must not hold the internal lock" flock -n "$orphan_dir/native.lock" true
+  expect_true "an orphaned probe must not hold the lock of the cron wrapper" flock -n "$orphan_dir/check.lock" true
+)
+
+# The next run removes what killed runs left, and nothing else.
+(
+  prefix="$tmp_dir/stale-run"
+  probes=()
+  trap 'kill ${probes[@]+"${probes[@]}"} 2>/dev/null || true' EXIT
+  # $1: directory, $2: file the process has on its command line.
+  start_probe() {
+    : > "$2"
+    tail -f "$2" > /dev/null 2>&1 &
+    probes+=("$!")
+    echo "$!" > "$1/scan-wireproxy.pid"
+    for ((i = 0; i < 50; i++)); do if grep -qaF -- "$2" "/proc/$!/cmdline"; then break; fi; sleep 0.1; done
+  }
+  dead="$(bash -c 'echo $$')"
+  mkdir -p "$prefix.dead/race/0" "$prefix.reused" "$prefix.live" "$prefix.own" "$prefix.young" "$prefix.old" "$tmp_dir/linked"
+  for name in dead reused; do echo "$dead" > "$prefix.$name/owner.pid"; done
+  echo "$$" > "$prefix.live/owner.pid"
+  echo "$dead" > "$prefix.own/owner.pid"; echo "$dead" > "$tmp_dir/linked/owner.pid"
+  ln -s "$tmp_dir/linked" "$prefix.link"
+  start_probe "$prefix.dead" "$prefix.dead/scan-proxy.conf"
+  start_probe "$prefix.dead/race/0" "$prefix.dead/race/0/scan-proxy.conf"
+  start_probe "$prefix.live" "$prefix.live/scan-proxy.conf"
+  # The recorded number now belongs to a process that has nothing to do with the directory.
+  start_probe "$prefix.reused" "$tmp_dir/unrelated"
+  touch -d '2 hours ago' "$prefix.old"
+  TMP_DIR="$prefix.own"
+  reap_stale_runs "$prefix" 2> "$tmp_dir/reap.log" || fail "reaping stale runs"
+  for i in 0 1; do expect_false "a probe of a killed run is stopped" kill -0 "${probes[$i]}" 2>/dev/null; done
+  for i in 2 3; do expect_true "other processes keep running" kill -0 "${probes[$i]}"; done
+  for name in dead reused old; do [[ ! -e "$prefix.$name" ]] || fail "the $name directory must be removed"; done
+  for name in live own young; do [[ -d "$prefix.$name" ]] || fail "the $name directory must stay"; done
+  [[ -L "$prefix.link" && -e "$tmp_dir/linked/owner.pid" ]] || fail "a symbolic link must be left alone"
+  [[ "$(wc -l < "$tmp_dir/reap.log" | tr -d ' ')" == "1" ]] || fail "one line reports what was removed"
+  reap_stale_runs "$prefix" 2> "$tmp_dir/reap.log" || fail "reaping with nothing to remove"
+  [[ ! -s "$tmp_dir/reap.log" ]] || fail "nothing to remove, nothing to report"
+)
+fi
+
 # The first candidates are raced together, so they include random ones next to the cached and known.
 (
   USE_CUSTOM_ENDPOINTS=0; SCAN_COUNT=25; RACE_RANDOM=6
@@ -293,6 +430,73 @@ apply_best_line "$best_line"
     grep -qxF "$own" "$CRON_FILE" || fail "a schedule of the user's own is left alone"
   done
 )
+
+# The old check lock path is replaced once in the cron file and the timer unit, nothing else changes.
+(
+  CRON_FILE="$tmp_dir/lock-cron"; TIMER_SERVICE_FILE="$tmp_dir/lock-check.service"
+  reloads=0; systemctl() { [[ "$*" == "daemon-reload" ]] || return 1; reloads=$((reloads + 1)); }
+  tail_args='/usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --avoid-node DME >> /var/log/warp-check.log 2>&1'
+  old="flock -n /var/lock/warpwp-check.lock $tail_args"; new="flock -n -o /var/lib/warpwp/check.lock $tail_args"
+  cron_file() { printf '%s\n' 'SHELL=/bin/bash' '# /var/lock/warpwp-check.lock' '' "*/7 * * * * root $1"; }
+  unit_file() { printf '%s\n' '[Service]' 'Type=oneshot' "ExecStart=/bin/bash -lc '/usr/bin/$1'" 'Nice=10'; }
+  migrate() { migrate_scheduler_lock >/dev/null 2>&1 || fail "$1"; }
+  migrate "no scheduler files at all"
+  cron_file "$old" > "$CRON_FILE"; cron_file "$new" > "$CRON_FILE.expected"
+  migrate "lock path in the cron file"
+  cmp -s "$CRON_FILE" "$CRON_FILE.expected" || fail "only the lock of the cron line changes"
+  [[ "$reloads" == "0" ]] || fail "a cron file needs no daemon-reload"
+  unit_file "$old" > "$TIMER_SERVICE_FILE"; unit_file "$new" > "$TIMER_SERVICE_FILE.expected"
+  migrate "lock path in the timer unit"
+  cmp -s "$TIMER_SERVICE_FILE" "$TIMER_SERVICE_FILE.expected" || fail "only the lock of the timer unit changes"
+  [[ "$reloads" == "1" ]] || fail "a changed unit needs one daemon-reload"
+  # mv would give the file a new modification time.
+  touch -d '2 hours ago' "$CRON_FILE" "$TIMER_SERVICE_FILE"
+  migrate "already migrated files"
+  [[ -z "$(find "$CRON_FILE" "$TIMER_SERVICE_FILE" -mmin -60)" ]] || fail "migrated files must not be rewritten"
+  [[ "$reloads" == "1" ]] || fail "nothing changed, nothing to reload"
+  staged=("$tmp_dir"/lock-c*)
+  [[ "${#staged[@]}" == "4" ]] || fail "no staged copies are left behind"
+  # The switch to two minutes knows the new form as well.
+  line='root flock -n -o /var/lib/warpwp/check.lock /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --enough-good 1'
+  printf '%s\n' "*/10 * * * * $line" > "$CRON_FILE"
+  speed_up_schedule >/dev/null 2>&1 || fail "schedule migration of the new form"
+  grep -qxF "*/2 * * * * $line" "$CRON_FILE" || fail "the new form becomes two minutes too"
+)
+
+# The lock directory belongs to this user alone; an existing one keeps its mode.
+if [[ "$OSTYPE" == linux* ]]; then
+(
+  expect_true "lock directory" ensure_lock_dir "$tmp_dir/locks"
+  [[ "$(stat -c %a "$tmp_dir/locks")" == "700" ]] || fail "a new lock directory is private"
+  mkdir "$tmp_dir/shared-locks"; chmod 755 "$tmp_dir/shared-locks"
+  expect_true "existing lock directory" ensure_lock_dir "$tmp_dir/shared-locks"
+  [[ "$(stat -c %a "$tmp_dir/shared-locks")" == "755" ]] || fail "an existing directory keeps its mode"
+  ln -s "$tmp_dir/locks" "$tmp_dir/linked-locks"
+  expect_false "a symbolic link is no lock directory" ensure_lock_dir "$tmp_dir/linked-locks" 2>/dev/null
+  : > "$tmp_dir/lock-plain-file"
+  expect_false "a file is no lock directory" ensure_lock_dir "$tmp_dir/lock-plain-file" 2>/dev/null
+)
+fi
+
+# A rollback that fails must not cancel the other steps of the exit trap or change the exit code.
+set +e
+(
+  # shellcheck source=../warp-wireproxy-native.sh
+  source "$ROOT_DIR/warp-wireproxy-native.sh"
+  RUN_DIR_PREFIX="$tmp_dir/cleanup-run"
+  TMP_DIR="$(mktemp -d "$RUN_DIR_PREFIX.XXXXXX")"
+  printf '%s\n' "$TMP_DIR" > "$tmp_dir/cleanup-dir"
+  rollback_registration_transaction() { return 1; }
+  rollback_install_transaction() { echo install >> "$tmp_dir/cleanup-calls"; }
+  rollback_scan_transaction() { echo scan >> "$tmp_dir/cleanup-calls"; }
+  trap cleanup EXIT
+  exit 3
+)
+cleanup_rc=$?
+set -e
+[[ "$cleanup_rc" == "3" ]] || fail "the exit trap must keep the exit code, got $cleanup_rc"
+[[ "$(paste -sd, "$tmp_dir/cleanup-calls")" == "install,scan" ]] || fail "the other rollbacks run after a failed one"
+[[ ! -e "$(cat "$tmp_dir/cleanup-dir")" ]] || fail "the temporary directory is removed after a failed rollback"
 
 # A working current endpoint is kept in a repair unless another one lost fewer probes.
 (
@@ -452,12 +656,44 @@ SH
   [[ "$(cut -f1 <<< "$APPLIED_LINE")" == "162.159.192.9:2408" ]] || fail "WARPSCOUT selected endpoint"
 
   # wireproxy reads only the first Address line, so new configs put both addresses on one.
-  printf '%s\n' '{"config":{"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:8a00::1"}}}}' > "$ACCOUNT_JSON"
+  wg() { cat > /dev/null; printf '%s\n' 'public-key'; }
+  # $1: IPv4, $2: IPv6, $3: peer key, $4: endpoint; as JSON strings, so \n is a line break.
+  account() {
+    printf '{"id":"device-id","token":"device-token","config":{"interface":{"addresses":{"v4":"%s","v6":"%s"}},"peers":[{"public_key":"%s","endpoint":{"host":"%s"}}]}}\n' "$@" > "$ACCOUNT_JSON"
+  }
+  v4=172.16.0.2; v6=2606:4700:110:8a00::1; host=engage.cloudflareclient.com:2408
+  key='bmXOC+F1QSPGQ2ObwTOu6NWKSLW89kykyGw4RrHkGOU='
+  account "$v4" "$v6" "$key" "$host"
   WARP_CONF="$tmp_dir/written-warp.conf"; PROXY_CONF="$tmp_dir/written-proxy.conf"; LEGACY_WARP_CONF="$tmp_dir/written-legacy.conf"
   write_configs >/dev/null || fail "write_configs"
   for written in "$PROXY_CONF" "$WARP_CONF"; do
     [[ "$(grep '^Address' "$written")" == 'Address = 172.16.0.2/32, 2606:4700:110:8a00::1/128' ]] || fail "one Address line in $(basename "$written")"
   done
+
+  # Account fields go into the configs as they are, so anything but the expected format is refused.
+  account "$v4" "$v6" "$key" '[2606:4700:d0::a29f:c001]:2408'
+  expect_true "an IPv6 endpoint is valid" validate_account_pair "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE"
+  refused() {
+    local label="$1"; shift
+    account "$@"
+    expect_false "$label must be refused" validate_account_pair "$ACCOUNT_JSON" "$PRIVATE_KEY_FILE"
+  }
+  refused "an IPv4 address with a mask" "$v4/32" "$v6" "$key" "$host"
+  refused "an IPv6 address with a mask" "$v4" "$v6/128" "$key" "$host"
+  refused "a line break behind an IPv6 zone" "$v4" 'fe80::1%x\nADDRESS_V6=y' "$key" "$host"
+  refused "a short key" "$v4" "$v6" "${key:1}" "$host"
+  refused "a key with a line break" "$v4" "$v6" "$key\\n" "$host"
+  refused "port 0" "$v4" "$v6" "$key" engage.cloudflareclient.com:0
+  refused "a port above 65535" "$v4" "$v6" "$key" engage.cloudflareclient.com:65536
+  refused "an endpoint without a port" "$v4" "$v6" "$key" engage.cloudflareclient.com
+  refused "a broken IPv6 endpoint" "$v4" "$v6" "$key" '[1:]:2408'
+  refused "config lines in the endpoint" "$v4" "$v6" "$key" "$host"'\nENDPOINT=\nENDPOINT=[Socks5]\nENDPOINT=BindAddress = 0.0.0.0:1080'
+  rm -f "$WARP_CONF" "$PROXY_CONF" "$LEGACY_WARP_CONF"
+  if write_configs >/dev/null 2>&1; then fail "write_configs must refuse an account with config lines in it"; fi
+  for written in "$WARP_CONF" "$PROXY_CONF" "$LEGACY_WARP_CONF"; do
+    [[ ! -e "$written" ]] || fail "a refused account must write nothing to $(basename "$written")"
+  done
+  unset -f wg
 fi
 
 expect_true "valid IPv4 endpoint" valid_scanned_endpoint 162.159.192.1:2408
@@ -516,10 +752,13 @@ fake_host() {
   LEGACY_WARP_CONF="$WG_DIR/warp.conf"; ACCOUNT_JSON="$WG_DIR/account"; PRIVATE_KEY_FILE="$WG_DIR/key"
   GOOD_ENDPOINTS_FILE="$WG_DIR/good"; BAD_ENDPOINTS_FILE="$WG_DIR/bad"; SERVICE_FILE="$WG_DIR/unit"
   INSTALL_BACKUP_ROOT="$e2e/backup"; QUICK_CHECK_RETRY_DELAY=0; STABILITY_PROBES=3
-  CRON_FILE="$WG_DIR/cron"
+  CRON_FILE="$WG_DIR/cron"; TIMER_SERVICE_FILE="$WG_DIR/timer-unit"
+  INTERNAL_LOCK_FILE="$e2e/locks/native.lock"
+  # The run keeps its temporary directory, and looks for leftovers of killed runs, under the test's own.
+  RUN_DIR_PREFIX="$e2e/run/warp-wireproxy-native"; mkdir -p "$e2e/run"
   require_root() { :; }
   check_deps_light() { :; }
-  acquire_internal_lock() { :; }
+  if [[ "$OSTYPE" != linux* ]]; then acquire_internal_lock() { :; }; fi  # no flock in Git Bash
   find_wireproxy_bin() { printf '%s' true; }
   socks_port_listening() { return 0; }
   ss() { :; }
@@ -596,7 +835,7 @@ full_check() {
   mkdir -p "$e2e/wg"
   printf '%s\n' '[Peer]' 'Endpoint = 162.159.192.1:1111' '' '[Socks5]' 'BindAddress = 127.0.0.1:40000' > "$e2e/wg/proxy.conf"
   : > "$e2e/wg/unit"; : > "$e2e/systemctl.log"
-  printf '%s\n' '*/10 * * * * root /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --enough-good 1' > "$e2e/wg/cron"
+  printf '%s\n' '*/10 * * * * root flock -n /var/lock/warpwp-check.lock /usr/local/bin/warp-wireproxy-native.sh --check --scan-count 25 --enough-good 1' > "$e2e/wg/cron"
   # Not in a condition: the script relies on its own set -e.
   set +e
   run_full_check > "$e2e/out.log" 2>&1
@@ -607,6 +846,7 @@ full_check() {
 
 full_check enabled
 grep -q '^\*/2 ' "$e2e/wg/cron" || fail "--check must move the old ten minute schedule to two minutes"
+grep -q ' flock -n -o /var/lib/warpwp/check.lock /usr' "$e2e/wg/cron" || fail "--check must move the old lock path"
 grep -q '^Endpoint = 188.114.96.10:2408' "$e2e/wg/proxy.conf" || fail "--check must keep the repaired endpoint after it exits"
 [[ -e "$e2e/handshake-up" ]] || fail "the transient final check failure was not exercised"
 if grep -q 'system WARP' "$e2e/out.log"; then fail "a clean host must not be warned about system WARP"; fi
@@ -779,9 +1019,10 @@ run_full_install() (
   fake_host
   install_deps() { :; }
   ensure_wireproxy_installed() { :; }
+  wg() { cat > /dev/null; printf '%s\n' 'public-key'; }
   register_warp_account() {
     printf '%s\n' 'private-key-value' > "$PRIVATE_KEY_FILE"
-    printf '%s' '{"config":{"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:8a00::1"}},"peers":[{"public_key":"peer-key-value","endpoint":{"host":"188.114.96.10:2408"}}]}}' > "$ACCOUNT_JSON"
+    printf '%s' '{"id":"device-id","token":"device-token","config":{"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:8a00::1"}},"peers":[{"public_key":"bmXOC+F1QSPGQ2ObwTOu6NWKSLW89kykyGw4RrHkGOU=","endpoint":{"host":"188.114.96.10:2408"}}]}}' > "$ACCOUNT_JSON"
   }
   main --endpoints '188.114.96.10:2408'
 )

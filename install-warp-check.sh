@@ -8,7 +8,7 @@
 
 set -Eeuo pipefail
 
-RELEASE_TAG="${WARPWP_RELEASE_TAG:-v1.3.15}"
+RELEASE_TAG="${WARPWP_RELEASE_TAG:-v1.3.16}"
 RELEASE_BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$RELEASE_TAG"
 SCRIPT_URL="$RELEASE_BASE/warp-wireproxy-native.sh"
 SELF_URL="$RELEASE_BASE/install-warp-check.sh"
@@ -22,8 +22,10 @@ CRON_FILE="${WARPWP_CRON_FILE:-/etc/cron.d/warp-wireproxy-check}"
 LOG_FILE="${WARPWP_LOG_FILE:-/var/log/warp-check.log}"
 SCAN_COUNT="25"
 CRON_SCHEDULE="*/2 * * * *"
-LOCK_FILE="${WARPWP_CHECK_LOCK_FILE:-/var/lock/warpwp-check.lock}"
-ADMIN_LOCK_FILE="${WARPWP_ADMIN_LOCK_FILE:-/var/lock/warpwp-admin.lock}"
+# Блокировки лежат в своём каталоге root. В /var/lock (на Debian и Ubuntu это /run/lock с правами 1777)
+# файл мог заранее создать любой пользователь, и root его уже не открывал.
+LOCK_FILE="${WARPWP_CHECK_LOCK_FILE:-/var/lib/warpwp/check.lock}"
+ADMIN_LOCK_FILE="${WARPWP_ADMIN_LOCK_FILE:-/var/lib/warpwp/admin.lock}"
 ADMIN_LOCK_TIMEOUT="${WARPWP_ADMIN_LOCK_TIMEOUT:-30}"
 TIMER_SERVICE_FILE="${WARPWP_TIMER_SERVICE_FILE:-/etc/systemd/system/warp-wireproxy-check.service}"
 TIMER_FILE="${WARPWP_TIMER_FILE:-/etc/systemd/system/warp-wireproxy-check.timer}"
@@ -161,12 +163,25 @@ ensure_flock_installed() {
   command -v flock >/dev/null 2>&1 || { err "flock не появился после установки util-linux."; return 1; }
 }
 
+# Права существующего каталога не меняются: путь блокировки может вести в общий каталог.
+ensure_lock_dir() {
+  local dir="$1"
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    mkdir -p -- "$dir" || return 1
+    chmod 0700 -- "$dir" || return 1
+  fi
+  if [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]]; then
+    err "Каталог блокировок $dir — не каталог, ссылка или принадлежит другому пользователю."
+    return 1
+  fi
+}
+
 acquire_admin_lock() {
   if ! [[ "$ADMIN_LOCK_TIMEOUT" =~ ^[0-9]+$ ]]; then
     err "WARPWP_ADMIN_LOCK_TIMEOUT должен быть целым числом секунд."
     return 2
   fi
-  mkdir -p -- "$(dirname "$ADMIN_LOCK_FILE")" || return 1
+  ensure_lock_dir "$(dirname "$ADMIN_LOCK_FILE")" || return 1
   exec 9>"$ADMIN_LOCK_FILE" || return 1
   if ! flock -w "$ADMIN_LOCK_TIMEOUT" 9; then
     err "Другой процесс warpwp изменяет конфигурацию (lock: $ADMIN_LOCK_FILE)."
@@ -492,7 +507,10 @@ main() {
   ensure_cron_installed
   begin_scheduler_transaction
 
-  CHECK_CMD="flock -n $LOCK_FILE $LOCAL_SCRIPT --check --scan-count $SCAN_COUNT --enough-good 1"
+  ensure_lock_dir "$(dirname "$LOCK_FILE")"
+  # -o: проверка и её потомки не наследуют дескриптор блокировки. Иначе процесс, переживший
+  # проверку, держал бы блокировку дальше, и следующие запуски молча не начинались.
+  CHECK_CMD="flock -n -o $LOCK_FILE $LOCAL_SCRIPT --check --scan-count $SCAN_COUNT --enough-good 1"
 
   log "Скачиваю локальную копию warp-wireproxy-native.sh..."
   install_native_script
