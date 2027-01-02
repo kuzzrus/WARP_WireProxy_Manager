@@ -8,7 +8,7 @@
 
 set -Eeuo pipefail
 
-RELEASE_TAG="${WARPWP_RELEASE_TAG:-v1.3.16}"
+RELEASE_TAG="${WARPWP_RELEASE_TAG:-v1.3.17}"
 RELEASE_BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$RELEASE_TAG"
 SCRIPT_URL="$RELEASE_BASE/warp-wireproxy-native.sh"
 SELF_URL="$RELEASE_BASE/install-warp-check.sh"

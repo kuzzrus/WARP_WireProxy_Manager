@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.17 — wireproxy runs without root (warpwp 1.3.17, native 1.2.14)
+
+- `wireproxy.service` no longer runs as root. On systemd 247 and later the
+  unit uses `DynamicUser` and `LoadCredential`, as the unit shipped with
+  wireproxy does, plus the usual sandboxing (`ProtectSystem=strict`, no
+  capabilities, a system call filter). `proxy.conf` stays `root 0600`: systemd
+  hands the service a copy at every start, so changing the endpoint and
+  restarting works as before. `systemd-analyze security` goes from 9.6 to 1.3.
+- A SOCKS5 port below 1024 keeps `CAP_NET_BIND_SERVICE` and gives up the
+  private user namespace, in which such a port cannot be bound.
+- When the sandboxed unit does not start on a server (an old kernel, a
+  security profile, a binary in a home directory), the install writes the
+  previous unit and says so. An older systemd gets the previous unit unchanged.
+- An installed server gets the new unit at its next `warpwp --install`;
+  `--check` writes a unit only when there is none.
+
 ## v1.3.16 — locks of killed runs, a verified wireproxy download (warpwp 1.3.16, native 1.2.13)
 
 - A probe `wireproxy` inherited the descriptors of the check lock and of the

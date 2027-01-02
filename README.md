@@ -54,8 +54,8 @@ https://github.com/kuzzrus/WARP_WireProxy_Manager
 Текущая версия:
 
 ```text
-warpwp v1.3.16
-warp-wireproxy-native.sh v1.2.13
+warpwp v1.3.17
+warp-wireproxy-native.sh v1.2.14
 ```
 
 ---
@@ -67,7 +67,7 @@ warp-wireproxy-native.sh v1.2.13
 ```bash
 sudo bash <<'INSTALL_WARPWP'
 set -Eeuo pipefail
-TAG=v1.3.16
+TAG=v1.3.17
 BASE="https://github.com/kuzzrus/WARP_WireProxy_Manager/releases/download/$TAG"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
@@ -462,6 +462,19 @@ ip link show warp
 
 ---
 
+## Служба wireproxy
+
+На systemd 247 и новее `wireproxy.service` работает не от root: unit использует `DynamicUser` и `LoadCredential`, как unit из репозитория wireproxy, и закрывает службе лишнее (`ProtectSystem=strict`, без capabilities, фильтр системных вызовов). `proxy.conf` остаётся `root 0600`: systemd передаёт службе его копию при каждом старте, поэтому смена endpoint и перезапуск работают как раньше.
+
+Если изолированная служба на сервере не стартует, установка записывает прежний unit и сообщает об этом. На более старом systemd unit остаётся прежним. Уже установленный сервер получает новый unit при следующем `warpwp --install`.
+
+```bash
+systemctl show -p DynamicUser wireproxy
+systemd-analyze security wireproxy
+```
+
+---
+
 ## Обновление
 
 ```bash
@@ -473,7 +486,7 @@ warpwp --update
 Чтобы установить строго определённую версию:
 
 ```bash
-warpwp --update v1.3.16
+warpwp --update v1.3.17
 ```
 
 Сам `wireproxy` ставится версии, закреплённой в `warp-wireproxy-native.sh` (сейчас `v1.1.3`): архив релиза сверяется с SHA-256 до распаковки, а бинарь перед установкой пробно запускается. Уже установленный `wireproxy` не заменяется, пока он запускается.
